@@ -1,0 +1,257 @@
+<Page x:Class="WallpaperDownloader.App.Views.LibraryPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+      xmlns:gif="clr-namespace:WpfAnimatedGif;assembly=WpfAnimatedGif"
+      Loaded="OnLibraryPageLoaded"
+      Unloaded="OnLibraryPageUnloaded"
+      Background="Transparent">
+    <Grid Margin="10,8,10,12">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="304" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <Grid Height="34" Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="{Binding LibraryTotalText}"
+                           VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <ui:Button Command="{Binding RefreshLibraryCommand}"
+                               Icon="{ui:SymbolIcon ArrowClockwise24}"
+                               ToolTip="刷新本地壁纸" />
+                    <ui:Button Margin="6,0,0,0"
+                               Command="{Binding CheckUpdatesCommand}"
+                               Icon="{ui:SymbolIcon CloudArrowDown24}"
+                               ToolTip="检查更新" />
+                </StackPanel>
+            </Grid>
+
+            <ListBox Grid.Row="1"
+                     ItemsSource="{Binding Library}"
+                     SelectedItem="{Binding SelectedProject}"
+                     BorderThickness="0"
+                     Background="Transparent"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     VirtualizingPanel.IsVirtualizing="True"
+                     VirtualizingPanel.VirtualizationMode="Recycling">
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="Padding" Value="0" />
+                        <Setter Property="Margin" Value="0,0,6,6" />
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                    </Style>
+                </ListBox.ItemContainerStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <Border Style="{StaticResource WallpaperCardStyle}" Padding="7">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="88" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Border Height="50"
+                                        CornerRadius="4"
+                                        ClipToBounds="True"
+                                        Background="{DynamicResource ControlFillColorSecondaryBrush}">
+                                    <Image Source="{Binding CoverPath, Converter={StaticResource LocalImageSourceConverter}, ConverterParameter=192}"
+                                           Stretch="UniformToFill"
+                                           RenderOptions.BitmapScalingMode="HighQuality" />
+                                </Border>
+                                <StackPanel Grid.Column="1" Margin="9,0,0,0" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Title}"
+                                               FontWeight="SemiBold"
+                                               TextTrimming="CharacterEllipsis" />
+                                    <StackPanel Margin="0,4,0,0" Orientation="Horizontal">
+                                        <TextBlock Text="{Binding TypeText}"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Text="  ·  " FontSize="11"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Text="{Binding DownloadedText}"
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                    </StackPanel>
+                                    <TextBlock Text="有可用更新"
+                                               Margin="0,3,0,0"
+                                               FontSize="11"
+                                               Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                                               Visibility="{Binding UpdateAvailable, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+
+            <Grid Grid.Row="2" Height="34" Margin="0,6,6,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <ui:Button Command="{Binding PreviousLibraryPageCommand}"
+                           IsEnabled="{Binding CanGoPreviousLibraryPage}"
+                           Icon="{ui:SymbolIcon ChevronLeft24}"
+                           ToolTip="上一页" />
+                <TextBlock Grid.Column="1"
+                           Text="{Binding LibraryPageText}"
+                           HorizontalAlignment="Center"
+                           VerticalAlignment="Center" />
+                <ui:Button Grid.Column="2"
+                           Command="{Binding NextLibraryPageCommand}"
+                           IsEnabled="{Binding CanGoNextLibraryPage}"
+                           Icon="{ui:SymbolIcon ChevronRight24}"
+                           ToolTip="下一页" />
+            </Grid>
+        </Grid>
+
+        <Border Grid.Column="1"
+                Margin="12,0,0,0"
+                Padding="12,0,0,0"
+                BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                BorderThickness="1,0,0,0"
+                Visibility="{Binding HasSelectedProject, Converter={StaticResource BooleanToVisibilityConverter}}">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <Grid Background="Black" ClipToBounds="True">
+                    <Image x:Name="LocalImagePreview"
+                           Source="{Binding SelectedProject.Project.MainFile, Converter={StaticResource LocalImageSourceConverter}, ConverterParameter=1600}"
+                           Stretch="Uniform"
+                           RenderOptions.BitmapScalingMode="HighQuality"
+                           Visibility="{Binding SelectedProject.IsImage, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    <Image x:Name="LocalGifPreview"
+                           gif:ImageBehavior.AnimatedSource="{Binding SelectedProject.Project.MainFile, Converter={StaticResource LocalGifSourceConverter}, ConverterParameter=1600}"
+                           gif:ImageBehavior.RepeatBehavior="Forever"
+                           Stretch="Uniform"
+                           RenderOptions.BitmapScalingMode="HighQuality"
+                           Visibility="{Binding SelectedProject.IsGif, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    <MediaElement x:Name="PreviewMedia"
+                                  Source="{Binding SelectedProject.MediaSource}"
+                                  LoadedBehavior="Play"
+                                  UnloadedBehavior="Close"
+                                  Stretch="Uniform"
+                                  ScrubbingEnabled="True"
+                                  Visibility="{Binding SelectedProject.IsVideo, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    <Grid Visibility="{Binding SelectedProject.IsUnsupported, Converter={StaticResource BooleanToVisibilityConverter}}">
+                        <Image x:Name="UnsupportedCoverPreview"
+                               Source="{Binding SelectedProject.CoverPath, Converter={StaticResource LocalImageSourceConverter}, ConverterParameter=1600}"
+                               Stretch="Uniform"
+                               Opacity="0.72"
+                               RenderOptions.BitmapScalingMode="HighQuality" />
+                        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <ui:SymbolIcon Symbol="ImageMultiple24" Width="38" Height="38" Foreground="White" />
+                            <TextBlock Text="{Binding SelectedProject.TypeText}"
+                                       Margin="0,10,0,0"
+                                       FontSize="17"
+                                       FontWeight="SemiBold"
+                                       Foreground="White" />
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+
+                <Grid Grid.Row="1" Margin="0,10,0,0">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock Text="{Binding SelectedProject.Title}"
+                                       FontSize="17"
+                                       FontWeight="SemiBold"
+                                       MaxHeight="44"
+                                       TextWrapping="Wrap"
+                                       TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding SelectedProject.TypeText}"
+                                       Margin="0,3,0,0"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding SelectedProject.ExtractionSummary}"
+                                   Margin="14,0,0,0"
+                                   MaxWidth="280"
+                                   VerticalAlignment="Center"
+                                   TextAlignment="Right"
+                                   TextWrapping="Wrap"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Visibility="{Binding SelectedProject.HasPackage, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    </Grid>
+
+                    <ProgressBar Grid.Row="1"
+                                 Height="3"
+                                 Margin="0,8,0,0"
+                                 IsIndeterminate="True"
+                                 Visibility="{Binding SelectedProject.IsExtracting, Converter={StaticResource BooleanToVisibilityConverter}}" />
+
+                    <WrapPanel Grid.Row="2"
+                               Margin="0,9,0,0"
+                               HorizontalAlignment="Right"
+                               VerticalAlignment="Center">
+                        <ui:Button Command="{Binding UpdateProjectCommand}"
+                                   CommandParameter="{Binding SelectedProject}"
+                                   Content="更新"
+                                   Icon="{ui:SymbolIcon CloudArrowDown24}"
+                                   Appearance="Primary"
+                                   IsEnabled="{Binding SelectedProject.CanDelete}"
+                                   Visibility="{Binding SelectedProject.UpdateAvailable, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                        <ui:Button Margin="7,0,0,0"
+                                   Command="{Binding ExtractProjectMediaCommand}"
+                                   CommandParameter="{Binding SelectedProject}"
+                                   Content="{Binding SelectedProject.ExtractButtonText}"
+                                   Icon="{ui:SymbolIcon FolderZip24}"
+                                   Appearance="Primary"
+                                   IsEnabled="{Binding SelectedProject.CanExtractMedia}"
+                                   Visibility="{Binding SelectedProject.HasPackage, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                        <ui:Button Margin="7,0,0,0"
+                                   Command="{Binding OpenProjectFolderCommand}"
+                                   CommandParameter="{Binding SelectedProject}"
+                                   Content="打开文件夹"
+                                   Icon="{ui:SymbolIcon Folder24}"
+                                   IsEnabled="{Binding SelectedProject.CanDelete}" />
+                        <ui:Button Margin="7,0,0,0"
+                                   Command="{Binding DeleteProjectCommand}"
+                                   CommandParameter="{Binding SelectedProject}"
+                                   Content="删除"
+                                   Icon="{ui:SymbolIcon Delete24}"
+                                   Appearance="Danger"
+                                   IsEnabled="{Binding SelectedProject.CanDelete}" />
+                    </WrapPanel>
+                </Grid>
+            </Grid>
+        </Border>
+
+        <StackPanel Grid.ColumnSpan="2"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Visibility="{Binding IsLibraryEmpty, Converter={StaticResource BooleanToVisibilityConverter}}">
+            <ui:SymbolIcon Symbol="Library24" Width="42" Height="42" Opacity="0.35" />
+            <TextBlock Text="暂无已下载壁纸"
+                       Margin="0,12,0,0"
+                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+        </StackPanel>
+    </Grid>
+</Page>

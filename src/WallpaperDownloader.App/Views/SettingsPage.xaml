@@ -1,0 +1,166 @@
+<Page x:Class="WallpaperDownloader.App.Views.SettingsPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+      Background="Transparent">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <Grid Margin="24,18,24,28" MaxWidth="900" HorizontalAlignment="Stretch">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <TextBlock Text="设置"
+                       Margin="0,0,0,22"
+                       Style="{StaticResource PageTitleStyle}" />
+
+            <Grid Grid.Row="1" Margin="0,0,0,20">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="190" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Text="Steam 账号" Style="{StaticResource SectionTitleStyle}" />
+                    <TextBlock Text="登录与许可状态"
+                               Margin="0,5,16,0"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+                <Grid Grid.Column="1">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="{Binding AccountName}"
+                               FontWeight="SemiBold"
+                               TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="1"
+                               Text="{Binding SessionStatus}"
+                               Margin="0,4,0,0"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap" />
+                    <WrapPanel Grid.Row="2" Margin="0,10,0,0">
+                        <ui:Button Margin="0,0,6,6"
+                                   Command="{Binding RetrySessionCommand}"
+                                   Content="重新连接"
+                                   Icon="{ui:SymbolIcon ArrowSync24}"
+                                   Appearance="Primary"
+                                   Visibility="{Binding CanRetrySession, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                        <ui:Button Margin="0,0,6,6"
+                                   Command="{Binding RequestSignInCommand}"
+                                   Content="重新扫码"
+                                   Icon="{ui:SymbolIcon QrCode24}"
+                                   Visibility="{Binding CanRetrySession, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                        <ui:Button Margin="0,0,6,6"
+                                   Command="{Binding RequestSignInCommand}"
+                                   Content="扫码登录"
+                                   Icon="{ui:SymbolIcon QrCode24}"
+                                   Appearance="Primary"
+                                   Visibility="{Binding CanStartSignIn, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                        <ui:Button Margin="0,0,6,6"
+                                   Command="{Binding SignOutCommand}"
+                                   Content="退出账号"
+                                   Icon="{ui:SymbolIcon SignOut24}"
+                                   Visibility="{Binding IsSignedIn, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    </WrapPanel>
+                </Grid>
+            </Grid>
+
+            <Separator Grid.Row="2" Margin="0,0,0,20" />
+
+            <Grid Grid.Row="3" Margin="0,0,0,20">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="190" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Text="下载目录" Style="{StaticResource SectionTitleStyle}" />
+                    <TextBlock Text="壁纸名称--创意工坊 ID"
+                               Margin="0,5,16,0"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+                <Grid Grid.Column="1" VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ui:TextBox Margin="0,0,8,0"
+                                Text="{Binding DownloadRoot}"
+                                IsReadOnly="True"
+                                TextWrapping="NoWrap"
+                                VerticalContentAlignment="Center" />
+                    <ui:Button Grid.Column="1"
+                               Command="{Binding ChooseDownloadRootCommand}"
+                               Icon="{ui:SymbolIcon Folder24}"
+                               ToolTip="选择目录" />
+                </Grid>
+            </Grid>
+
+            <Separator Grid.Row="4" Margin="0,0,0,20" />
+
+            <StackPanel Grid.Row="5">
+                <Grid Margin="0,0,0,18">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="190" />
+                        <ColumnDefinition Width="220" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                        <TextBlock Text="外观" Style="{StaticResource SectionTitleStyle}" />
+                        <TextBlock Text="窗口主题"
+                                   Margin="0,5,16,0"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                    <ComboBox Grid.Column="1"
+                              ItemsSource="{Binding ThemeOptions}"
+                              SelectedItem="{Binding SelectedTheme}" />
+                </Grid>
+
+                <Grid Margin="0,0,0,18">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="190" />
+                        <ColumnDefinition Width="220" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                        <TextBlock Text="已下载分页" Style="{StaticResource SectionTitleStyle}" />
+                        <TextBlock Text="左侧列表每页数量"
+                                   Margin="0,5,16,0"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                    <ComboBox Grid.Column="1"
+                              ItemsSource="{Binding LibraryPageSizeOptions}"
+                              SelectedItem="{Binding SelectedLibraryPageSize}" />
+                </Grid>
+
+                <Grid Margin="0,0,0,22">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="190" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                        <TextBlock Text="存储" Style="{StaticResource SectionTitleStyle}" />
+                        <TextBlock Text="缓存与下载性能"
+                                   Margin="0,5,16,0"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Text="缩略图缓存上限 512 MB" TextWrapping="Wrap" />
+                        <TextBlock Text="每个任务 4 个并行分块"
+                                   Margin="0,5,0,0"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+                </Grid>
+
+                <ui:Button Command="{Binding SaveSettingsCommand}"
+                           Content="保存设置"
+                           Icon="{ui:SymbolIcon Checkmark24}"
+                           Appearance="Primary"
+                           HorizontalAlignment="Left" />
+            </StackPanel>
+        </Grid>
+    </ScrollViewer>
+</Page>
