@@ -11,13 +11,14 @@ namespace WallpaperDownloader.Core.Storage;
 public sealed class DpapiTokenStore(string credentialPath) : ITokenStore
 {
     private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("WallpaperDownloader.Steam.RefreshToken.v1");
-    private readonly AtomicJsonStore<ProtectedCredential?> _store = new(credentialPath, () => null);
+    private readonly AtomicJsonStore<ProtectedCredential?> _store = new(credentialPath, () => null, keepBackup: false);
 
     public async Task<StoredSteamCredential?> LoadAsync(CancellationToken cancellationToken = default)
     {
         EnsureWindows();
         var protectedCredential = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
-        if (protectedCredential is null || string.IsNullOrWhiteSpace(protectedCredential.AccountName))
+        if (protectedCredential is null || string.IsNullOrWhiteSpace(protectedCredential.AccountName) ||
+            string.IsNullOrWhiteSpace(protectedCredential.ProtectedRefreshToken))
         {
             return null;
         }
@@ -44,7 +45,7 @@ public sealed class DpapiTokenStore(string credentialPath) : ITokenStore
         }
     }
 
-    public Task SaveAsync(StoredSteamCredential credential, CancellationToken cancellationToken = default)
+    public async Task SaveAsync(StoredSteamCredential credential, CancellationToken cancellationToken = default)
     {
         EnsureWindows();
         ArgumentException.ThrowIfNullOrWhiteSpace(credential.AccountName);
@@ -53,9 +54,10 @@ public sealed class DpapiTokenStore(string credentialPath) : ITokenStore
         try
         {
             var encrypted = ProtectedData.Protect(clearBytes, Entropy, DataProtectionScope.CurrentUser);
-            return _store.SaveAsync(
+            await _store.SaveAsync(
                 new ProtectedCredential(credential.AccountName, Convert.ToBase64String(encrypted)),
-                cancellationToken);
+                cancellationToken).ConfigureAwait(false);
+            File.Delete(_store.Path + ".bak");
         }
         finally
         {

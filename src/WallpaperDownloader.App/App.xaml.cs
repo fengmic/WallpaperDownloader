@@ -52,9 +52,8 @@ public partial class App : Application
                 };
                 if (dialog.ShowDialog(window) == true)
                 {
-                    settings.DownloadRoot = dialog.FolderName;
+                    await Services.SettingsStore.UpdateAsync(current => current with { DownloadRoot = dialog.FolderName });
                     ViewModel.DownloadRoot = dialog.FolderName;
-                    await settingsStore.SaveAsync(settings);
                 }
             }
 

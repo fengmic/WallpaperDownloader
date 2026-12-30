@@ -17,8 +17,7 @@ public sealed class AppServices : IAsyncDisposable
         AppSettings settings)
     {
         Paths = paths;
-        SettingsStore = settingsStore;
-        Settings = settings;
+        SettingsStore = new AppSettingsStore(settingsStore, settings);
         var handler = new SocketsHttpHandler
         {
             AutomaticDecompression = DecompressionMethods.All,
@@ -36,7 +35,7 @@ public sealed class AppServices : IAsyncDisposable
             Timeout = TimeSpan.FromSeconds(30)
         };
         _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) WallpaperDownloader/1.0");
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) WallpaperDownloader/0.2.0");
         _httpClient.DefaultRequestHeaders.AcceptLanguage.ParseAdd("zh-CN,zh;q=0.9,en;q=0.8");
 
         SessionService = new SteamSessionService(new DpapiTokenStore(paths.CredentialFile));
@@ -50,6 +49,8 @@ public sealed class AppServices : IAsyncDisposable
             DownloadService,
             paths.QueueFile,
             settings.ConcurrentChunks);
+        QueueService.SetAuthorized(false);
+        SessionService.SessionChanged += OnSessionChanged;
         LibraryService = new LocalLibraryService(paths.LibraryFile);
         PackageExtractionService = new ScenePackageExtractionService(
             System.IO.Path.Combine(AppContext.BaseDirectory, "tools", "RePKG.exe"));
@@ -61,8 +62,8 @@ public sealed class AppServices : IAsyncDisposable
     }
 
     public AppDataPaths Paths { get; }
-    public AtomicJsonStore<AppSettings> SettingsStore { get; }
-    public AppSettings Settings { get; }
+    public AppSettingsStore SettingsStore { get; }
+    public AppSettings Settings => SettingsStore.Current;
     public IWorkshopCatalogService CatalogService { get; }
     public SteamSessionService SessionService { get; }
     public IWorkshopDownloadService DownloadService { get; }
@@ -72,8 +73,12 @@ public sealed class AppServices : IAsyncDisposable
     public WindowsRecycleBinService RecycleBinService { get; }
     public ThumbnailCacheService ThumbnailCache { get; }
 
+    private void OnSessionChanged(object? sender, SteamSessionSnapshot snapshot) =>
+        QueueService.SetAuthorized(snapshot.State == SteamSessionState.SignedIn && snapshot.OwnsWallpaperEngine);
+
     public async ValueTask DisposeAsync()
     {
+        SessionService.SessionChanged -= OnSessionChanged;
         await QueueService.DisposeAsync().ConfigureAwait(false);
         if (!QueueService.IsShutdownComplete)
         {

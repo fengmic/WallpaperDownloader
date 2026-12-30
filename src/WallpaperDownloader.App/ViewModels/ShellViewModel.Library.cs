@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using CommunityToolkit.Mvvm.Input;
+using CommunityToolkit.Mvvm.ComponentModel;
 using WallpaperDownloader.Core.Formatting;
 using WallpaperDownloader.Core.Models;
 using WallpaperDownloader.Core.Services;
@@ -9,20 +10,90 @@ namespace WallpaperDownloader.App.ViewModels;
 
 public partial class ShellViewModel
 {
+    private int _scanVersion;
+    private int _pageBeforeSearch = 1;
+    private int _lastLibraryPage = 1;
+    private IReadOnlyList<LocalProjectViewModel> _visibleProjects = [];
+
+    public string[] LibraryTypes { get; } = ["全部类型", "视频壁纸", "场景壁纸", "网页壁纸", "应用壁纸", "图片壁纸", "未知类型"];
+    public string[] LibrarySorts { get; } = ["最近下载", "最近修改", "标题排序"];
+    [ObservableProperty] private string _libraryQuery = "";
+    [ObservableProperty] private string _libraryType = "全部类型";
+    [ObservableProperty] private string _librarySort = "最近下载";
+    [ObservableProperty] private string _jumpPage = "1";
+    [ObservableProperty] private string _libraryEmptyText = "暂无已下载壁纸";
+
+    partial void OnLibraryQueryChanged(string? oldValue, string newValue)
+    {
+        if (string.IsNullOrWhiteSpace(oldValue)) _pageBeforeSearch = _libraryPageNumber;
+        UpdateLibraryView(string.IsNullOrWhiteSpace(newValue) ? _pageBeforeSearch : 1);
+    }
+
+    partial void OnLibraryTypeChanged(string value) => UpdateLibraryView(1);
+    partial void OnLibrarySortChanged(string value) => UpdateLibraryView(1);
+
+    [RelayCommand]
+    private void JumpLibraryPage()
+    {
+        if (!int.TryParse(JumpPage, out var page) || page < 1 || page > _lastLibraryPage)
+        {
+            JumpPage = _libraryPageNumber.ToString();
+            RequestNotification("页码无效", $"请输入 1 到 {_lastLibraryPage} 的页码。", AppNotificationKind.Information);
+            return;
+        }
+        ShowLibraryPage(page);
+    }
+
+    private void UpdateLibraryView(int page, ulong? preferred = null)
+    {
+        var query = LibraryQuery.Trim();
+        var matches = _allLibraryProjects.Where(x => (LibraryType == LibraryTypes[0] || x.TypeText == LibraryType) &&
+            (query.Length == 0 || x.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+             x.PublishedFileId.ToString().Contains(query, StringComparison.Ordinal)));
+        _visibleProjects = (LibrarySort switch
+        {
+            "最近修改" => matches.OrderByDescending(x => x.Modified),
+            "标题排序" => matches.OrderBy(x => x.Title, StringComparer.CurrentCultureIgnoreCase),
+            _ => matches
+        }).ToArray();
+        LibraryEmptyText = _allLibraryProjects.Count == 0 ? "暂无已下载壁纸" : "没有匹配项，请调整搜索或类型";
+        ShowLibraryPage(page, preferred);
+        OnPropertyChanged(nameof(IsLibraryEmpty));
+    }
+
     [RelayCommand]
     private async Task RefreshLibraryAsync()
     {
-        var selectedPublishedFileId = SelectedProject?.PublishedFileId;
-        var projects = await _services.LibraryService.ScanAsync(
-            DownloadRoot,
-            _services.QueueService.Jobs);
-        _allLibraryProjects = projects
-            .Select(project => new LocalProjectViewModel(
-                project,
-                _updates.Contains(project.PublishedFileId)))
-            .ToArray();
-        ShowLibraryPage(_libraryPageNumber, selectedPublishedFileId);
-        OnPropertyChanged(nameof(IsLibraryEmpty));
+        var version = ++_scanVersion;
+        var root = DownloadRoot;
+        var jobs = _services.QueueService.GetJobSummaries();
+        var updates = _updates;
+        try
+        {
+            var projects = await Task.Run(async () =>
+            {
+                var scanned = await _services.LibraryService.ScanAsync(root, jobs, _lifetime.Token);
+                return scanned.Select(project => new LocalProjectViewModel(
+                    project, updates.Contains(project.PublishedFileId))).ToArray();
+            }, _lifetime.Token);
+            if (version != _scanVersion || _disposed || root != DownloadRoot)
+            {
+                return;
+            }
+
+            _allLibraryProjects = projects;
+            UpdateLibraryView(_libraryPageNumber, SelectedProject?.PublishedFileId);
+        }
+        catch (OperationCanceledException) when (_disposed)
+        {
+        }
+        catch (Exception exception)
+        {
+            if (version == _scanVersion && !_disposed)
+            {
+                RequestNotification("刷新已下载列表失败", exception.Message, AppNotificationKind.Error);
+            }
+        }
     }
 
     [RelayCommand]
@@ -48,9 +119,16 @@ public partial class ShellViewModel
     {
         try
         {
-            _updates = await _services.LibraryService.FindUpdatesAsync(
+            var root = DownloadRoot;
+            var updates = await _services.LibraryService.FindUpdatesAsync(
                 _allLibraryProjects.Select(item => item.Project),
-                _services.CatalogService);
+                _services.CatalogService, _lifetime.Token);
+            if (_disposed || root != DownloadRoot)
+            {
+                return;
+            }
+
+            _updates = updates;
             await RefreshLibraryAsync();
             RequestNotification(
                 "更新检查完成",
@@ -73,7 +151,18 @@ public partial class ShellViewModel
 
         try
         {
-            var item = (await _services.CatalogService.GetDetailsAsync([project.PublishedFileId])).SingleOrDefault();
+            if (!CanDownload)
+            {
+                RequestNotification("暂时无法更新", "请登录拥有 Wallpaper Engine 的 Steam 账号。", AppNotificationKind.Information);
+                return;
+            }
+
+            var root = DownloadRoot;
+            var item = (await _services.CatalogService.GetDetailsAsync([project.PublishedFileId], _lifetime.Token)).SingleOrDefault();
+            if (root != DownloadRoot || _disposed)
+            {
+                return;
+            }
             if (item is null)
             {
                 StatusMessage = "无法获取这个壁纸的更新信息。";
@@ -81,7 +170,7 @@ public partial class ShellViewModel
                 return;
             }
 
-            await _services.QueueService.EnqueueAsync(item, DownloadRoot);
+            await _services.QueueService.EnqueueUpdateAsync(item, root, project.Project, _lifetime.Token);
             StatusMessage = $"已加入更新队列：{project.Title}";
             RequestNotification("已加入更新队列", project.Title, AppNotificationKind.Success);
         }
@@ -122,7 +211,9 @@ public partial class ShellViewModel
             AppNotificationKind.Information);
         try
         {
-            var result = await _services.PackageExtractionService.ExtractMediaAsync(project.Project, DownloadRoot);
+            var root = DownloadRoot;
+            var result = await Task.Run(() => _services.PackageExtractionService.ExtractMediaAsync(
+                project.Project, root, _lifetime.Token), _lifetime.Token);
             project.RefreshExtractionState();
             RequestNotification(
                 "媒体提取完成",
@@ -179,8 +270,9 @@ public partial class ShellViewModel
         try
         {
             await RequestLibraryPreviewReleaseAsync(project);
-            var jobs = _services.QueueService.Jobs
-                .Where(job => job.PublishedFileId == project.PublishedFileId)
+            var jobs = _services.QueueService.GetJobSummaries()
+                .Where(job => job.PublishedFileId == project.PublishedFileId &&
+                    string.Equals(job.TargetDirectory, project.Project.Directory, StringComparison.OrdinalIgnoreCase))
                 .ToArray();
             foreach (var job in jobs.Where(job => job.Status is
                          DownloadJobStatus.Queued or
@@ -195,8 +287,9 @@ public partial class ShellViewModel
             await _services.RecycleBinService.MoveProjectToRecycleBinAsync(
                 project.Project.Directory,
                 DownloadRoot);
-            var remainingJobs = _services.QueueService.Jobs
-                .Where(job => job.PublishedFileId == project.PublishedFileId)
+            var remainingJobs = _services.QueueService.GetJobSummaries()
+                .Where(job => job.PublishedFileId == project.PublishedFileId &&
+                    string.Equals(job.TargetDirectory, project.Project.Directory, StringComparison.OrdinalIgnoreCase))
                 .ToArray();
             foreach (var job in remainingJobs)
             {
@@ -223,10 +316,12 @@ public partial class ShellViewModel
     private void ShowLibraryPage(int requestedPageNumber, ulong? preferredPublishedFileId = null)
     {
         var page = Pagination.Create(
-            _allLibraryProjects,
+            _visibleProjects,
             requestedPageNumber,
-            SelectedLibraryPageSize.Value);
+            _libraryPageSize);
         _libraryPageNumber = page.PageNumber;
+        _lastLibraryPage = page.TotalPages;
+        JumpPage = page.PageNumber.ToString();
         Library.Clear();
         foreach (var project in page.Items)
         {
@@ -237,7 +332,7 @@ public partial class ShellViewModel
             ? Library.FirstOrDefault(item => item.PublishedFileId == publishedFileId) ?? Library.FirstOrDefault()
             : Library.FirstOrDefault();
         LibraryPageText = $"第 {page.PageNumber} / {page.TotalPages} 页";
-        LibraryTotalText = $"共 {page.TotalItems} 项";
+        LibraryTotalText = $"{page.TotalItems} / {_allLibraryProjects.Count} 项";
         CanGoPreviousLibraryPage = page.PageNumber > 1;
         CanGoNextLibraryPage = page.PageNumber < page.TotalPages;
     }
@@ -245,9 +340,9 @@ public partial class ShellViewModel
     private void RestoreLibrarySelection(LocalProjectViewModel project)
     {
         var index = -1;
-        for (var itemIndex = 0; itemIndex < _allLibraryProjects.Count; itemIndex++)
+        for (var itemIndex = 0; itemIndex < _visibleProjects.Count; itemIndex++)
         {
-            if (_allLibraryProjects[itemIndex].PublishedFileId == project.PublishedFileId)
+            if (_visibleProjects[itemIndex].PublishedFileId == project.PublishedFileId)
             {
                 index = itemIndex;
                 break;
@@ -260,7 +355,7 @@ public partial class ShellViewModel
             return;
         }
 
-        var pageNumber = index / SelectedLibraryPageSize.Value + 1;
+        var pageNumber = index / _libraryPageSize + 1;
         ShowLibraryPage(pageNumber, project.PublishedFileId);
     }
 

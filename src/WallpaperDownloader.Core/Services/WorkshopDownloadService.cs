@@ -38,6 +38,10 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
         {
             manifest = await _contentClient.ResolveManifestAsync(item, cancellationToken).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (DownloadException)
         {
             throw;
@@ -47,52 +51,46 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
             throw new DownloadException(DownloadErrorType.Network, "无法解析 Steam 内容清单。", exception);
         }
 
-        var wasUpdate = job.ManifestId != 0 && job.ManifestId != manifest.ManifestId;
-        if (job.ManifestId != manifest.ManifestId)
-        {
-            job.CompletedChunks.Clear();
-            job.CompletedChunkIndices.Clear();
-            job.BytesDownloaded = 0;
-        }
-
-        job.ManifestId = manifest.ManifestId;
-        job.TotalBytes = manifest.TotalSize;
         try
         {
             ValidateManifestPaths(manifest, job.TargetDirectory);
-        }
-        catch (InvalidDataException exception)
-        {
-            throw new DownloadException(DownloadErrorType.UnsafePath, exception.Message, exception);
-        }
+            ValidateLayout(manifest, item);
+            var wasUpdate = job.ManifestId != 0 && job.ManifestId != manifest.ManifestId;
+            var stagingRoot = GetStagingRoot(job, manifest.ManifestId);
+            EnsureStagingPath(job, stagingRoot);
+            EnsureNoReparsePoints(stagingRoot);
+            ValidateStagedFiles(stagingRoot, manifest, cancellationToken);
+            var stagingParent = Path.GetDirectoryName(stagingRoot)!;
+            SetHidden(stagingParent);
 
-        EnsureFreeSpace(job.TargetDirectory, manifest.TotalSize - job.BytesDownloaded);
+            var emptyStaging = !Directory.EnumerateFileSystemEntries(stagingRoot).Any();
+            lock (job)
+            {
+                if (job.ManifestId != manifest.ManifestId || emptyStaging)
+                {
+                    job.CompletedChunks.Clear();
+                    job.CompletedChunkIndices.Clear();
+                    job.BytesDownloaded = 0;
+                }
 
-        var stagingRoot = GetStagingRoot(job, manifest.ManifestId);
-        EnsureStagingPath(job, stagingRoot);
-        Directory.CreateDirectory(stagingRoot);
-        SetHidden(Path.GetDirectoryName(stagingRoot)!);
-        var hashIndex = await LocalFileHashIndex.LoadAsync(
-            Path.Combine(Path.GetDirectoryName(stagingRoot)!, HashIndexFileName),
-            cancellationToken).ConfigureAwait(false);
-        if (wasUpdate && Directory.Exists(job.TargetDirectory))
-        {
-            await SeedUnchangedFilesAsync(
-                job,
-                manifest,
-                stagingRoot,
-                job.TargetDirectory,
-                hashIndex,
-                checkpoint,
-                cancellationToken).ConfigureAwait(false);
-            await TrySaveHashIndexAsync(hashIndex, cancellationToken).ConfigureAwait(false);
-        }
+                job.ManifestId = manifest.ManifestId;
+                job.TotalBytes = manifest.TotalSize;
+            }
 
-        job.Status = DownloadJobStatus.Downloading;
-        await CheckpointAsync(job, checkpoint, cancellationToken).ConfigureAwait(false);
+            EnsureFreeSpace(job.TargetDirectory, job.TotalBytes - job.BytesDownloaded);
+            var hashIndex = await LocalFileHashIndex.LoadAsync(
+                Path.Combine(stagingParent, HashIndexFileName), cancellationToken).ConfigureAwait(false);
+            if (Directory.Exists(job.TargetDirectory))
+            {
+                EnsureNoReparsePoints(job.TargetDirectory);
+                await SeedUnchangedFilesAsync(
+                    job, manifest, stagingRoot, job.TargetDirectory, hashIndex, checkpoint, cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
-        try
-        {
+            job.Status = DownloadJobStatus.Downloading;
+            await CheckpointAsync(job, checkpoint, cancellationToken).ConfigureAwait(false);
+
             using var chunkSlots = new SemaphoreSlim(concurrentChunks, concurrentChunks);
             var filePlans = CreateFilePlans(manifest);
             await Parallel.ForEachAsync(
@@ -136,15 +134,15 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
 
             EnsureNoReparsePoints(stagingRoot);
 
+            ValidateStagedFiles(stagingRoot, manifest, cancellationToken);
             var finalDirectory = job.TargetDirectory;
-            await CommitAsync(stagingRoot, finalDirectory, job.PublishedFileId, cancellationToken).ConfigureAwait(false);
-            hashIndex.ReplaceWithManifest(manifest, finalDirectory);
-            await TrySaveHashIndexAsync(hashIndex, CancellationToken.None).ConfigureAwait(false);
+            Commit(stagingRoot, finalDirectory, job.PublishedFileId, hashIndex, cancellationToken);
+            await TrySaveHashIndexAsync(hashIndex, manifest, finalDirectory).ConfigureAwait(false);
             job.Status = DownloadJobStatus.Completed;
             job.BytesDownloaded = job.TotalBytes;
             job.ErrorType = DownloadErrorType.None;
             job.ErrorMessage = "";
-            await CheckpointAsync(job, checkpoint, cancellationToken).ConfigureAwait(false);
+            await CheckpointAsync(job, checkpoint, CancellationToken.None).ConfigureAwait(false);
             progress?.Report(new DownloadProgress(job.JobId, job.Status, job.BytesDownloaded, job.TotalBytes, ""));
             return new DownloadResult(finalDirectory, manifest.ManifestId, job.BytesDownloaded, wasUpdate);
         }
@@ -184,8 +182,19 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
             job.PublishedFileId.ToString());
         if (Directory.Exists(stagingParent))
         {
-            EnsureNoReparsePoints(stagingParent);
-            Directory.Delete(stagingParent, recursive: true);
+            // Backups may contain an unrelated pre-existing project. Only remove
+            // manifest directories, never the backup or the project's hash index.
+            EnsureDirectoryTree(stagingParent, Path.GetDirectoryName(job.TargetDirectory)!);
+            foreach (var directory in Directory.EnumerateDirectories(stagingParent))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var name = Path.GetFileName(directory);
+                if (ulong.TryParse(name, out var id) && id > 0 && name == id.ToString())
+                {
+                    EnsureNoReparsePoints(directory);
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
         }
 
         return Task.CompletedTask;
@@ -370,8 +379,6 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
                     FileOptions.Asynchronous | FileOptions.SequentialScan);
                 existingHash = Convert.ToHexString(
                     await SHA1.HashDataAsync(existingStream, cancellationToken).ConfigureAwait(false));
-                existingInfo.Refresh();
-                hashIndex.Set(file.Path, existingInfo, existingHash);
             }
 
             if (!existingHash.Equals(file.Sha1, StringComparison.OrdinalIgnoreCase))
@@ -386,17 +393,31 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
                 EnsureDirectoryTree(directory, stagingRoot);
             }
 
-            File.Copy(existingFile, stagedFile, overwrite: true);
+            if (File.Exists(stagedFile))
+            {
+                // Keep any partial data for the per-chunk verification pass.
+                continue;
+            }
+
+            await using (var source = File.OpenRead(existingFile))
+            await using (var target = new FileStream(stagedFile, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                             81920, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                await source.CopyToAsync(target, cancellationToken).ConfigureAwait(false);
+            }
+
             lock (job)
             {
                 for (var chunkIndex = 0; chunkIndex < file.Chunks.Count; chunkIndex++)
                 {
                     var index = plan.FirstChunkIndex + chunkIndex;
-                    job.CompletedChunkIndices.Add(index);
+                    if (job.CompletedChunkIndices.Add(index) &&
+                        !job.CompletedChunks.Contains($"{file.Path}|{file.Chunks[chunkIndex].Id}"))
+                    {
+                        job.BytesDownloaded += file.Chunks[chunkIndex].UncompressedLength;
+                    }
                     job.CompletedChunks.Remove($"{file.Path}|{file.Chunks[chunkIndex].Id}");
                 }
-
-                job.BytesDownloaded += file.Size;
             }
 
             await CheckpointAsync(job, checkpoint, cancellationToken).ConfigureAwait(false);
@@ -404,12 +425,12 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
     }
 
     private static async Task TrySaveHashIndexAsync(
-        LocalFileHashIndex hashIndex,
-        CancellationToken cancellationToken)
+        LocalFileHashIndex hashIndex, ContentManifest manifest, string finalDirectory)
     {
         try
         {
-            await hashIndex.SaveIfChangedAsync(cancellationToken).ConfigureAwait(false);
+            hashIndex.ReplaceWithManifest(manifest, finalDirectory);
+            await hashIndex.SaveIfChangedAsync(CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception exception) when (
             exception is IOException or UnauthorizedAccessException or InvalidDataException)
@@ -418,10 +439,11 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
         }
     }
 
-    private static async Task CommitAsync(
+    private static void Commit(
         string stagingRoot,
         string finalDirectory,
         ulong publishedFileId,
+        LocalFileHashIndex hashIndex,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -443,6 +465,21 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
         if (hadExistingFinal)
         {
             EnsureNoReparsePoints(finalDirectory);
+            // Preserve a backup if the old project contains user files (including extracted media).
+            if (existingFinalIsOwned)
+            {
+                foreach (var file in Directory.EnumerateFiles(finalDirectory, "*", SearchOption.AllDirectories))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!hashIndex.TryGetHash(Path.GetRelativePath(finalDirectory, file), new FileInfo(file), out _))
+                    {
+                        existingFinalIsOwned = false;
+                        break;
+                    }
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
             Directory.Move(finalDirectory, backupDirectory);
         }
 
@@ -467,8 +504,6 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
 
             throw;
         }
-
-        await Task.CompletedTask;
     }
 
     private static string GetStagingRoot(DownloadJob job, ulong manifestId)
@@ -493,6 +528,59 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
         }
 
         return result;
+    }
+
+    private static void ValidateLayout(ContentManifest manifest, WallpaperItem item)
+    {
+        if (manifest.ManifestId == 0 || manifest.HContentFile != item.HContentFile ||
+            manifest.Files.Count == 0)
+        {
+            throw new DownloadException(DownloadErrorType.ManifestChanged, "清单为空或版本不匹配，请重新获取项目。");
+        }
+
+        long total = 0;
+        long count = 0;
+        foreach (var file in manifest.Files)
+        {
+            count += file.Chunks.Count;
+            if (file.Size < 0 || file.Size > long.MaxValue - total || count > ChunkRangeCodec.MaxDecodedIndices)
+            {
+                throw new DownloadException(DownloadErrorType.UnsupportedContent, "清单大小或分块数超出支持范围。");
+            }
+
+            total += file.Size;
+            long offset = 0;
+            foreach (var chunk in file.Chunks.OrderBy(chunk => chunk.Offset))
+            {
+                if (chunk.Offset != offset || chunk.UncompressedLength is <= 0 or > 32 * 1024 * 1024 ||
+                    chunk.CompressedLength is <= 0 or > 64 * 1024 * 1024 ||
+                    chunk.UncompressedLength > file.Size - offset)
+                {
+                    throw new DownloadException(DownloadErrorType.UnsupportedContent, "清单包含无效或重叠的分块。");
+                }
+
+                offset += chunk.UncompressedLength;
+            }
+
+            if (offset != file.Size)
+            {
+                throw new DownloadException(DownloadErrorType.UnsupportedContent, "清单分块不完整。");
+            }
+        }
+    }
+
+    private static void ValidateStagedFiles(string root, ContentManifest manifest, CancellationToken token)
+    {
+        var expected = manifest.Files.Select(file => ManifestPath.ResolveUnderRoot(root, file.Path))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+        {
+            token.ThrowIfCancellationRequested();
+            if (!expected.Contains(path))
+            {
+                throw new InvalidDataException("暂存目录存在清单外文件，请检查暂存目录后重试。");
+            }
+        }
     }
 
     private static void ValidateManifestPaths(ContentManifest manifest, string projectRoot)
@@ -621,7 +709,17 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
                 return false;
             }
 
+            if ((File.GetAttributes(markerPath) & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+
             var marker = File.ReadAllText(markerPath).Trim();
+            if (!Path.IsPathFullyQualified(marker))
+            {
+                return false;
+            }
+
             return Path.GetFullPath(marker).Equals(
                 Path.GetFullPath(finalDirectory),
                 StringComparison.OrdinalIgnoreCase);
@@ -636,6 +734,17 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
     {
         try
         {
+            if (File.Exists(path))
+            {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return;
+                }
+
+                // FileMode.Create cannot overwrite a hidden file on Windows.
+                File.SetAttributes(path, File.GetAttributes(path) & ~FileAttributes.Hidden);
+            }
+
             File.WriteAllText(path, Path.GetFullPath(finalDirectory));
             if (OperatingSystem.IsWindows())
             {
@@ -683,14 +792,18 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
     {
         try
         {
-            var prefix = Path.GetFullPath(stagingParent) + Path.DirectorySeparatorChar;
             foreach (var marker in Directory.EnumerateFiles(stagingParent, "cleanup-*.pending"))
             {
-                var target = File.ReadAllText(marker).Trim();
-                if (!Path.GetFullPath(target).StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+                var target = Path.GetFullPath(File.ReadAllText(marker).Trim());
+                if (!string.Equals(Path.GetDirectoryName(target), stagingParent, StringComparison.OrdinalIgnoreCase) ||
                     !Path.GetFileName(target).StartsWith("backup-", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
+                }
+
+                if (Directory.Exists(target))
+                {
+                    EnsureNoReparsePoints(target);
                 }
 
                 if (TryDeleteDirectory(target))
@@ -699,7 +812,7 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
                 }
             }
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or NotSupportedException)
         {
         }
     }
@@ -720,7 +833,7 @@ public sealed class WorkshopDownloadService(IContentClient contentClient) : IWor
 
         var drive = new DriveInfo(root);
         var reserve = Math.Max(64L * 1024 * 1024, requiredBytes / 20);
-        if (drive.AvailableFreeSpace < requiredBytes + reserve)
+        if (drive.AvailableFreeSpace - reserve < requiredBytes)
         {
             throw new DownloadException(DownloadErrorType.DiskFull, "磁盘可用空间不足，无法开始下载。");
         }

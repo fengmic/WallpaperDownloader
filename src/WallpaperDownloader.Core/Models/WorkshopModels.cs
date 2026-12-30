@@ -75,6 +75,11 @@ public sealed record WorkshopPage(
 
     /// <summary>Whether the HTML fallback had to filter only the current page.</summary>
     public bool ClientFiltered { get; init; }
+
+    public bool FilteredPageEmpty { get; init; }
+    public bool SourceExhausted { get; init; }
+    public bool CanContinue => !SourceExhausted && (Items.Count > 0 || FilteredPageEmpty) &&
+                               (!TotalPages.HasValue || CurrentPage < TotalPages);
 }
 
 public enum WorkshopCatalogError

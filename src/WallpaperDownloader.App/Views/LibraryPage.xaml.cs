@@ -1,6 +1,7 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Media;
+using System.Windows.Input;
 using System.Windows.Threading;
 using WallpaperDownloader.App.ViewModels;
 using WpfAnimatedGif;
@@ -10,47 +11,151 @@ namespace WallpaperDownloader.App.Views;
 public partial class LibraryPage : Page
 {
     private readonly ShellViewModel _viewModel;
-    private ScrollViewer? _outerScrollViewer;
-    private ScrollBarVisibility _previousOuterScrollMode;
-    private bool _isSubscribed;
+    private readonly PageViewport _viewport = new();
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(350) };
+    private Window? _host;
+    private bool _playing;
+    private bool _syncing;
 
     public LibraryPage()
     {
         InitializeComponent();
-        _viewModel = ((App)Application.Current).ViewModel;
-        DataContext = _viewModel;
+        DataContext = _viewModel = ((App)Application.Current).ViewModel;
+        _timer.Tick += (_, _) => SyncTimeline();
     }
 
     private void OnLibraryPageLoaded(object sender, RoutedEventArgs e)
     {
-        _outerScrollViewer = FindAncestor<ScrollViewer>(this);
-        if (_outerScrollViewer is not null)
-        {
-            _previousOuterScrollMode = _outerScrollViewer.VerticalScrollBarVisibility;
-            _outerScrollViewer.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
-        }
-
-        if (!_isSubscribed)
-        {
-            _viewModel.LibraryPreviewReleaseRequested += OnLibraryPreviewReleaseRequested;
-            _isSubscribed = true;
-        }
+        if (_host is not null) return;
+        _host = Window.GetWindow(this);
+        if (_host is null) return;
+        _viewport.Attach(this);
+        _host.PreviewKeyDown += OnKey;
+        _viewModel.LibraryPreviewReleaseRequested += OnLibraryPreviewReleaseRequested;
+        _viewModel.PropertyChanged += OnSelection;
+        StartPreview();
     }
 
     private void OnLibraryPageUnloaded(object sender, RoutedEventArgs e)
     {
-        if (_isSubscribed)
-        {
-            _viewModel.LibraryPreviewReleaseRequested -= OnLibraryPreviewReleaseRequested;
-            _isSubscribed = false;
-        }
-
+        if (_host is not null) _host.PreviewKeyDown -= OnKey;
+        _host = null;
+        _viewModel.PropertyChanged -= OnSelection;
+        _viewModel.LibraryPreviewReleaseRequested -= OnLibraryPreviewReleaseRequested;
         ClosePreview();
-        if (_outerScrollViewer is not null)
+        _viewport.Detach();
+    }
+
+    private void OnKey(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
         {
-            _outerScrollViewer.VerticalScrollBarVisibility = _previousOuterScrollMode;
-            _outerScrollViewer = null;
+            LibrarySearch.Focus();
+            LibrarySearch.SelectAll();
         }
+        else if (e.Key == Key.Escape && LibrarySearch.IsKeyboardFocusWithin)
+            _viewModel.LibraryQuery = "";
+        else if (e.Key == Key.Space && (Player.IsKeyboardFocused || Timeline.IsKeyboardFocused))
+            TogglePlayback(this, e);
+        else return;
+        e.Handled = true;
+    }
+
+    private void OnSelection(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(ShellViewModel.SelectedProject)) StartPreview();
+    }
+
+    private void StartPreview()
+    {
+        StopVideo();
+        if (_viewModel.SelectedProject?.MediaSource is not { } uri) return;
+        PreviewMedia.Source = uri;
+        PlayButton.Content = "暂停";
+        _playing = true;
+        PreviewMedia.Play();
+    }
+
+    private void StopVideo()
+    {
+        _timer.Stop();
+        _playing = false;
+        Timeline.IsEnabled = false;
+        TimeLabel.Text = "00:00 / 00:00";
+        try
+        {
+            PreviewMedia.Stop();
+            PreviewMedia.Close();
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or NotSupportedException) { }
+        PreviewMedia.Source = null;
+    }
+
+    private void OnMediaOpened(object sender, RoutedEventArgs e)
+    {
+        if (_host is null || PreviewMedia.Source is null) return;
+        Timeline.IsEnabled = PreviewMedia.NaturalDuration.HasTimeSpan;
+        SyncTimeline();
+        if (_playing) _timer.Start();
+    }
+
+    private void OnMediaFailed(object sender, ExceptionRoutedEventArgs e)
+    {
+        _timer.Stop();
+        _playing = false;
+        PlayButton.Content = "播放";
+        TimeLabel.Text = "预览不可用";
+    }
+
+    private void OnMediaEnded(object sender, RoutedEventArgs e)
+    {
+        _timer.Stop();
+        _playing = false;
+        PlayButton.Content = "重播";
+        PreviewMedia.Position = TimeSpan.Zero;
+        SyncTimeline();
+    }
+
+    private void SyncTimeline()
+    {
+        if (!PreviewMedia.NaturalDuration.HasTimeSpan) return;
+        var length = PreviewMedia.NaturalDuration.TimeSpan;
+        var time = PreviewMedia.Position;
+        _syncing = true;
+        Timeline.Maximum = length.TotalSeconds;
+        Timeline.Value = time.TotalSeconds;
+        _syncing = false;
+        TimeLabel.Text = $"{(int)time.TotalMinutes:D2}:{time.Seconds:D2} / {(int)length.TotalMinutes:D2}:{length.Seconds:D2}";
+    }
+
+    private void OnSeek(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!_syncing && PreviewMedia?.Source is not null && PreviewMedia.NaturalDuration.HasTimeSpan)
+        {
+            PreviewMedia.Position = TimeSpan.FromSeconds(e.NewValue);
+            if (!_playing) SyncTimeline();
+        }
+    }
+
+    private void OnPreviewClick(object sender, MouseButtonEventArgs e)
+    {
+        Player.Focus();
+        TogglePlayback(sender, e);
+    }
+
+    private void TogglePlayback(object sender, RoutedEventArgs e)
+    {
+        if (PreviewMedia.Source is null) return;
+        if (_playing) { PreviewMedia.Pause(); _timer.Stop(); }
+        else { PreviewMedia.Play(); _timer.Start(); }
+        _playing = !_playing;
+        PlayButton.Content = _playing ? "暂停" : "播放";
+    }
+
+    private void ToggleMute(object sender, RoutedEventArgs e)
+    {
+        PreviewMedia.IsMuted = !PreviewMedia.IsMuted;
+        MuteButton.Content = PreviewMedia.IsMuted ? "取消静音" : "静音";
     }
 
     private async Task OnLibraryPreviewReleaseRequested(LocalProjectViewModel project)
@@ -61,35 +166,9 @@ public partial class LibraryPage : Page
 
     private void ClosePreview()
     {
-        PreviewMedia.SetCurrentValue(MediaElement.LoadedBehaviorProperty, MediaState.Manual);
-        PreviewMedia.SetCurrentValue(MediaElement.UnloadedBehaviorProperty, MediaState.Manual);
-        try
-        {
-            PreviewMedia.Stop();
-            PreviewMedia.Close();
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or NotSupportedException)
-        {
-        }
-
-        PreviewMedia.SetCurrentValue(MediaElement.SourceProperty, null);
-        PreviewMedia.SetCurrentValue(MediaElement.LoadedBehaviorProperty, MediaState.Play);
-        PreviewMedia.SetCurrentValue(MediaElement.UnloadedBehaviorProperty, MediaState.Close);
+        StopVideo();
         LocalImagePreview.SetCurrentValue(Image.SourceProperty, null);
         LocalGifPreview.SetCurrentValue(ImageBehavior.AnimatedSourceProperty, null);
         UnsupportedCoverPreview.SetCurrentValue(Image.SourceProperty, null);
-    }
-
-    private static T? FindAncestor<T>(DependencyObject source) where T : DependencyObject
-    {
-        for (var current = source; current is not null; current = VisualTreeHelper.GetParent(current))
-        {
-            if (current is T match)
-            {
-                return match;
-            }
-        }
-
-        return null;
     }
 }

@@ -112,8 +112,10 @@ public sealed class PackageExtractionTests
         Assert.Throws<InvalidDataException>(() => ProjectDirectoryGuard.ResolveDirectChild(root, outside));
     }
 
-    [Fact]
-    public async Task BundledRePkg_ExtractsNormalImageFromValidPackage()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(194)]
+    public async Task BundledRePkg_ExtractsNormalImageFromValidPackage(int minimumRootLength)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -124,6 +126,10 @@ public sealed class PackageExtractionTests
         var toolPath = Path.Combine(AppContext.BaseDirectory, "tools", "RePKG.exe");
         Assert.True(File.Exists(toolPath), "测试输出缺少 RePKG.exe。");
         var downloadRoot = Path.Combine(temporary.Path, "downloads");
+        if (downloadRoot.Length < minimumRootLength)
+        {
+            downloadRoot = downloadRoot.PadRight(minimumRootLength, 'x');
+        }
         var projectDirectory = Path.Combine(downloadRoot, "Scene sample--1234");
         Directory.CreateDirectory(projectDirectory);
         var packagePath = Path.Combine(projectDirectory, "scene.pkg");
@@ -134,6 +140,7 @@ public sealed class PackageExtractionTests
 
         Assert.Equal(1, result.MediaFileCount);
         Assert.Equal(PixelPng, await File.ReadAllBytesAsync(Path.Combine(result.OutputDirectory, "assets", "pixel.png")));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(downloadRoot, ".wallpaper-downloader")));
     }
 
     private static LocalWallpaperProject CreateProject(string projectDirectory, string packagePath) =>

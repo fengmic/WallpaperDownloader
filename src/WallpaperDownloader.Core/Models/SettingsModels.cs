@@ -7,21 +7,21 @@ public enum AppThemeMode
     Dark
 }
 
-public sealed class AppSettings
+public sealed record AppSettings
 {
-    public string DownloadRoot { get; set; } = "";
-    public AppThemeMode Theme { get; set; } = AppThemeMode.System;
-    public AgeRating AgeRating { get; set; } = AgeRating.Everyone;
-    public bool ExactSearch { get; set; }
-    public WorkshopSort BrowseSort { get; set; } = WorkshopSort.Popular;
-    public WorkshopTimeRange BrowseTimeRange { get; set; } = WorkshopTimeRange.Week;
-    public WallpaperType[] BrowseTypes { get; set; } = [];
-    public string[] BrowseResolutions { get; set; } = [];
-    public string[] BrowseGenres { get; set; } = [];
-    public AgeRating[]? BrowseAgeRatings { get; set; }
-    public int LibraryPageSize { get; set; } = 10;
-    public long ThumbnailCacheLimitBytes { get; set; } = WallpaperConstants.DefaultThumbnailCacheBytes;
-    public int ConcurrentChunks { get; set; } = WallpaperConstants.DefaultChunkConcurrency;
+    public string DownloadRoot { get; init; } = "";
+    public AppThemeMode Theme { get; init; } = AppThemeMode.System;
+    public AgeRating AgeRating { get; init; } = AgeRating.Everyone;
+    public bool ExactSearch { get; init; }
+    public WorkshopSort BrowseSort { get; init; } = WorkshopSort.Popular;
+    public WorkshopTimeRange BrowseTimeRange { get; init; } = WorkshopTimeRange.Week;
+    public WallpaperType[] BrowseTypes { get; init; } = [];
+    public string[] BrowseResolutions { get; init; } = [];
+    public string[] BrowseGenres { get; init; } = [];
+    public AgeRating[]? BrowseAgeRatings { get; init; }
+    public int LibraryPageSize { get; init; } = 10;
+    public long ThumbnailCacheLimitBytes { get; init; } = WallpaperConstants.DefaultThumbnailCacheBytes;
+    public int ConcurrentChunks { get; init; } = WallpaperConstants.DefaultChunkConcurrency;
 }
 
 public sealed record StoredSteamCredential(string AccountName, string RefreshToken);

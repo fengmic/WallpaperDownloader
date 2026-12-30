@@ -43,7 +43,7 @@ public sealed class SteamKitContentClient : IContentClient, IAsyncDisposable
         var depotId = await GetWorkshopDepotIdAsync(cancellationToken).ConfigureAwait(false);
         var keyResponse = await _session.SteamApps.GetDepotDecryptionKey(depotId, WallpaperConstants.AppId)
             .ToTask()
-            .WaitAsync(cancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(30), cancellationToken)
             .ConfigureAwait(false);
         if (keyResponse.Result != EResult.OK)
         {
@@ -51,6 +51,7 @@ public sealed class SteamKitContentClient : IContentClient, IAsyncDisposable
         }
 
         var servers = (await _session.SteamContent.GetServersForSteamPipe(_session.CellId, 20)
+                .WaitAsync(TimeSpan.FromSeconds(30), cancellationToken)
                 .ConfigureAwait(false))
             .Where(server => !server.SteamChinaOnly && !server.UseAsProxy)
             .OrderBy(server => server.WeightedLoad)
@@ -66,6 +67,7 @@ public sealed class SteamKitContentClient : IContentClient, IAsyncDisposable
                 item.HContentFile,
                 "public",
                 "")
+            .WaitAsync(TimeSpan.FromSeconds(30), cancellationToken)
             .ConfigureAwait(false);
         var context = new ManifestDownloadContext(servers, keyResponse.DepotKey);
         PruneContexts();
@@ -77,9 +79,13 @@ public sealed class SteamKitContentClient : IContentClient, IAsyncDisposable
                 cancellationToken)
             .ConfigureAwait(false);
 
+        if (nativeManifest.Files?.Any(file => file.Flags.HasFlag(EDepotFileFlag.Symlink)) == true)
+        {
+            throw new DownloadException(DownloadErrorType.UnsafePath, "不支持包含符号链接的 Steam 清单。");
+        }
+
         var files = (nativeManifest.Files ?? [])
-            .Where(file => !file.Flags.HasFlag(EDepotFileFlag.Directory) &&
-                           !file.Flags.HasFlag(EDepotFileFlag.Symlink))
+            .Where(file => !file.Flags.HasFlag(EDepotFileFlag.Directory))
             .Select(file => new ManifestFile(
                 file.FileName,
                 checked((long)file.TotalSize),
@@ -267,7 +273,7 @@ public sealed class SteamKitContentClient : IContentClient, IAsyncDisposable
                     WallpaperConstants.AppId,
                     depotId,
                     host)
-                .WaitAsync(cancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(30), cancellationToken)
                 .ConfigureAwait(false);
             if (response.Result == EResult.OK && !string.IsNullOrWhiteSpace(response.Token))
             {
@@ -373,7 +379,7 @@ public sealed class SteamKitContentClient : IContentClient, IAsyncDisposable
                 package: null,
                 metaDataOnly: false)
             .ToTask()
-            .WaitAsync(cancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(30), cancellationToken)
             .ConfigureAwait(false);
         foreach (var response in responses?.Results ?? [])
         {
@@ -419,7 +425,9 @@ public sealed class SteamKitContentClient : IContentClient, IAsyncDisposable
             var error = _session.Snapshot.State == SteamSessionState.LicenseMissing
                 ? DownloadErrorType.NotOwned
                 : DownloadErrorType.SessionExpired;
-            throw new DownloadException(error, _session.Snapshot.Message);
+            throw new DownloadException(error, error == DownloadErrorType.NotOwned
+                ? "当前账号缺少 Wallpaper Engine 许可。"
+                : "Steam 会话不可用，请恢复连接后重试。");
         }
     }
 

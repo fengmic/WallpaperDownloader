@@ -21,6 +21,8 @@ public partial class MainWindow : FluentWindow
         DataContext = viewModel;
         InitializeComponent();
         _snackbarService.SetSnackbarPresenter(NotificationPresenter);
+        _viewModel.SettingsRequested += OnSettingsRequested;
+        _viewModel.RemovalRequested += ConfirmRemoval;
         _viewModel.SignInRequested += OnSignInRequested;
         _viewModel.NotificationRequested += OnNotificationRequested;
         _viewModel.ConfirmationRequested += OnConfirmationRequested;
@@ -28,6 +30,16 @@ public partial class MainWindow : FluentWindow
 
     private void OnNavigationLoaded(object sender, RoutedEventArgs e) =>
         RootNavigation.Navigate(typeof(DiscoverPage));
+
+    private void OnSettingsRequested(object? sender, EventArgs e) =>
+        RootNavigation.Navigate(typeof(SettingsPage));
+
+    private RemovalChoice ConfirmRemoval(DownloadJobViewModel job)
+    {
+        var dialog = new RemovalDialog(job) { Owner = this };
+        dialog.ShowDialog();
+        return dialog.Choice;
+    }
 
     private void OnSignInRequested(object? sender, EventArgs e)
     {
@@ -70,6 +82,8 @@ public partial class MainWindow : FluentWindow
 
     protected override void OnClosed(EventArgs e)
     {
+        _viewModel.SettingsRequested -= OnSettingsRequested;
+        _viewModel.RemovalRequested -= ConfirmRemoval;
         _viewModel.SignInRequested -= OnSignInRequested;
         _viewModel.NotificationRequested -= OnNotificationRequested;
         _viewModel.ConfirmationRequested -= OnConfirmationRequested;

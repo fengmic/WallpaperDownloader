@@ -26,7 +26,8 @@ public static class ProjectDirectoryGuard
             throw new InvalidDataException("拒绝操作下载根目录之外的壁纸文件夹。");
         }
 
-        if ((File.GetAttributes(fullProject) & FileAttributes.ReparsePoint) != 0)
+        if ((File.GetAttributes(fullRoot) & FileAttributes.ReparsePoint) != 0 ||
+            (File.GetAttributes(fullProject) & FileAttributes.ReparsePoint) != 0)
         {
             throw new InvalidDataException("拒绝操作符号链接或目录联接指向的壁纸文件夹。");
         }
@@ -62,6 +63,12 @@ public static class ProjectDirectoryGuard
             }
 
             parent = Path.GetDirectoryName(parent);
+        }
+
+        if ((File.GetAttributes(fullProject) & FileAttributes.ReparsePoint) != 0 ||
+            (File.Exists(fullFile) && (File.GetAttributes(fullFile) & FileAttributes.ReparsePoint) != 0))
+        {
+            throw new InvalidDataException("拒绝读取符号链接或目录联接指向的文件。");
         }
 
         return fullFile;

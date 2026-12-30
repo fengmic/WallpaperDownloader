@@ -104,16 +104,20 @@ public sealed class WorkshopCatalogService : IWorkshopCatalogService
         string html;
         try
         {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
             using var request = new HttpRequestMessage(HttpMethod.Get, uri);
             using var response = await _httpClient.SendAsync(
                     request,
                     HttpCompletionOption.ResponseHeadersRead,
-                    cancellationToken)
+                    timeout.Token)
                 .ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
-            html = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            await response.Content.LoadIntoBufferAsync(16 * 1024 * 1024, timeout.Token).ConfigureAwait(false);
+            html = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+        catch (Exception exception) when (exception is HttpRequestException or IOException ||
+            exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
             throw new WorkshopCatalogException(
                 WorkshopCatalogError.ServiceUnavailable,
@@ -165,6 +169,8 @@ public sealed class WorkshopCatalogService : IWorkshopCatalogService
             Items = ApplySearchResultOrdering(query, merged),
             ServerFiltered = !clientFiltered,
             ClientFiltered = clientFiltered,
+            FilteredPageEmpty = clientFiltered && merged.Length == 0,
+            SourceExhausted = parsed.TotalPages is { } last && parsed.CurrentPage >= last,
             TotalPages = clientFiltered ? null : parsed.TotalPages
         };
     }
@@ -182,6 +188,7 @@ public sealed class WorkshopCatalogService : IWorkshopCatalogService
         var items = new List<WallpaperItem>(ids.Length);
         foreach (var batch in ids.Chunk(100))
         {
+            var requested = batch.ToHashSet();
             var form = new List<KeyValuePair<string, string>>(batch.Length + 1)
             {
                 new("itemcount", batch.Length.ToString())
@@ -193,6 +200,8 @@ public sealed class WorkshopCatalogService : IWorkshopCatalogService
 
             try
             {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(30));
                 using var request = new HttpRequestMessage(HttpMethod.Post, DetailsUri)
                 {
                     Content = new FormUrlEncodedContent(form)
@@ -200,23 +209,25 @@ public sealed class WorkshopCatalogService : IWorkshopCatalogService
                 using var response = await _httpClient.SendAsync(
                         request,
                         HttpCompletionOption.ResponseHeadersRead,
-                        cancellationToken)
+                        timeout.Token)
                     .ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
-                await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+                await response.Content.LoadIntoBufferAsync(16 * 1024 * 1024, timeout.Token).ConfigureAwait(false);
+                await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
                 var payload = await JsonSerializer.DeserializeAsync<DetailsEnvelope>(
                     stream,
                     JsonOptions,
-                    cancellationToken).ConfigureAwait(false);
+                    timeout.Token).ConfigureAwait(false);
                 foreach (var detail in payload?.Response?.Details ?? [])
                 {
-                    if (detail.Result != 1)
+                    if (detail is null || detail.Result != 1)
                     {
                         continue;
                     }
 
                     if (detail.ConsumerAppId != WallpaperConstants.AppId ||
-                        !ulong.TryParse(detail.PublishedFileId, out var publishedFileId))
+                        !ulong.TryParse(detail.PublishedFileId, out var publishedFileId) ||
+                        !requested.Remove(publishedFileId))
                     {
                         continue;
                     }
@@ -230,11 +241,11 @@ public sealed class WorkshopCatalogService : IWorkshopCatalogService
                         Title = detail.Title ?? "未命名壁纸",
                         Author = detail.Creator ?? "未知作者",
                         Description = StripDescription(detail.Description),
-                        Tags = detail.Tags?.Select(tag => tag.Tag ?? "").Where(tag => tag.Length > 0).ToArray() ?? [],
+                        Tags = detail.Tags?.Select(tag => tag?.Tag ?? "").Where(tag => tag.Length > 0).ToArray() ?? [],
                         PreviewUri = TryUri(detail.PreviewUrl),
                         FileSize = fileSize,
                         LifetimeSubscriptions = detail.LifetimeSubscriptions,
-                        UpdatedAt = DateTimeOffset.FromUnixTimeSeconds(Math.Max(0, detail.TimeUpdated)),
+                        UpdatedAt = DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(detail.TimeUpdated, 0, DateTimeOffset.MaxValue.ToUnixTimeSeconds())),
                         WorkshopUri = new Uri($"https://steamcommunity.com/sharedfiles/filedetails/?id={publishedFileId}")
                     });
                 }
@@ -246,7 +257,8 @@ public sealed class WorkshopCatalogService : IWorkshopCatalogService
                     "Steam 返回了无法识别的项目详情。",
                     exception);
             }
-            catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException)
+            catch (Exception exception) when (exception is HttpRequestException or IOException ||
+                exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
             {
                 throw new WorkshopCatalogException(
                     WorkshopCatalogError.ServiceUnavailable,
@@ -273,6 +285,7 @@ public sealed class WorkshopCatalogService : IWorkshopCatalogService
         }
 
         if (!Uri.TryCreate(input, UriKind.Absolute, out var uri) ||
+            uri.Scheme is not ("https" or "http") || uri.UserInfo.Length != 0 ||
             !IsSteamCommunityHost(uri.Host) ||
             !IsPublishedFilePath(uri.AbsolutePath))
         {
@@ -702,7 +715,7 @@ public sealed class WorkshopCatalogService : IWorkshopCatalogService
     }
 
     internal static Uri? TryUri(string? value) =>
-        Uri.TryCreate(value, UriKind.Absolute, out var uri) ? uri : null;
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https" ? uri : null;
 
     private sealed record TagFilterPlan(
         string[] ServerRequiredTags,

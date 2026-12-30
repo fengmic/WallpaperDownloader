@@ -9,7 +9,7 @@ internal interface ISearchRequestCoordinator : IDisposable
 
 internal sealed record SearchRequest(long Version, CancellationTokenSource Cancellation)
 {
-    public CancellationToken Token => Cancellation.Token;
+    public CancellationToken Token { get; } = Cancellation.Token;
 }
 
 internal sealed class SearchRequestCoordinator : ISearchRequestCoordinator
@@ -55,7 +55,6 @@ internal sealed class SearchRequestCoordinator : ISearchRequestCoordinator
         lock (_sync)
         {
             _activeCancellation?.Cancel();
-            _activeCancellation?.Dispose();
             _activeCancellation = null;
         }
     }

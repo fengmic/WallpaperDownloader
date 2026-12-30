@@ -5,6 +5,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using CommunityToolkit.Mvvm.Input;
+using CommunityToolkit.Mvvm.ComponentModel;
 using WallpaperDownloader.App.Imaging;
 using WallpaperDownloader.Core.Models;
 
@@ -12,22 +13,61 @@ namespace WallpaperDownloader.App.ViewModels;
 
 public partial class ShellViewModel
 {
+    private bool _hasNextPage;
+    private int _lastRequestedPage = 1;
+
+    [RelayCommand]
+    private Task RetryCatalogAsync() => SearchAsync(_lastRequestedPage);
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasDirectError))]
+    private string _directError = "";
+
+    [ObservableProperty]
+    private string _filterSummary = "";
+
+    [ObservableProperty]
+    private bool _showCatalogNotice;
+
+    [ObservableProperty]
+    private bool _catalogLoadFailed;
+
+    [ObservableProperty]
+    private string _loadingLabel = "";
+
+    public bool HasDirectError => DirectError.Length > 0;
+    partial void OnDirectInputChanged(string value) => DirectError = "";
+
+    [RelayCommand]
+    private async Task ClearSearchAsync()
+    {
+        SearchText = "";
+        await SearchAsync();
+    }
+
+    [RelayCommand]
+    private void ClearFacet(string group)
+    {
+        switch (group)
+        {
+            case "类型": RestoreSelections(TypeFilterOptions, []); break;
+            case "分辨率": RestoreSelections(ResolutionFilterOptions, []); break;
+            case "题材": RestoreSelections(GenreFilterOptions, []); break;
+            case "年龄分级": RestoreSelections(AgeFilterOptions, [AgeRating.Everyone]); break;
+        }
+    }
+
     [RelayCommand]
     private async Task ApplyFiltersAsync()
     {
-        _currentPage = 1;
-        _totalPages = null;
         CommitFilterDraft();
-        UpdateBrowseFilterSettings();
-        await _services.SettingsStore.SaveAsync(_services.Settings);
+        await TrySaveSettingsAsync(WithBrowseFilters);
         await SearchAsync();
     }
 
     [RelayCommand]
     private async Task SearchCurrentAsync()
     {
-        _currentPage = 1;
-        _totalPages = null;
         await SearchAsync();
     }
 
@@ -40,7 +80,6 @@ public partial class ShellViewModel
         RestoreSelections(ResolutionFilterOptions, _appliedResolutions, StringComparer.OrdinalIgnoreCase);
         RestoreSelections(GenreFilterOptions, _appliedGenres, StringComparer.OrdinalIgnoreCase);
         RestoreSelections(AgeFilterOptions, _appliedAgeRatings);
-        UpdateActiveFilterCount();
     }
 
     [RelayCommand]
@@ -53,12 +92,26 @@ public partial class ShellViewModel
         RestoreSelections(ResolutionFilterOptions, [], StringComparer.OrdinalIgnoreCase);
         RestoreSelections(GenreFilterOptions, [], StringComparer.OrdinalIgnoreCase);
         RestoreSelections(AgeFilterOptions, [AgeRating.Everyone]);
-        UpdateActiveFilterCount();
     }
 
-    private async Task SearchAsync()
+    public bool CanPreviousPage => !IsCatalogBusy && _currentPage > 1;
+    public bool CanNextPage => !IsCatalogBusy && _hasNextPage;
+
+    partial void OnIsCatalogBusyChanged(bool value)
     {
+        OnPropertyChanged(nameof(CanPreviousPage));
+        OnPropertyChanged(nameof(CanNextPage));
+    }
+
+    private async Task SearchAsync(int requestedPage = 1)
+    {
+        _lastRequestedPage = requestedPage;
         var request = _searchCoordinator.Begin();
+        ShowCatalogNotice = false;
+        CatalogLoadFailed = false;
+        LoadingLabel = string.IsNullOrWhiteSpace(SearchText)
+            ? $"正在加载创意工坊第 {requestedPage} 页…"
+            : $"正在搜索“{SearchText}” · 第 {requestedPage} 页…";
         IsCatalogBusy = true;
         CatalogMessage = "正在加载创意工坊...";
         try
@@ -72,7 +125,7 @@ public partial class ShellViewModel
                 Resolutions: _appliedResolutions,
                 Genres: _appliedGenres,
                 AgeRatings: _appliedAgeRatings,
-                Page: _currentPage);
+                Page: requestedPage);
             var page = await _services.CatalogService.BrowseAsync(query, request.Token);
             if (!_searchCoordinator.IsCurrent(request))
             {
@@ -89,10 +142,13 @@ public partial class ShellViewModel
                 Wallpapers.Add(card);
             }
 
+            _currentPage = page.CurrentPage;
             _totalPages = page.TotalPages;
+            _hasNextPage = page.CanContinue;
+            ShowCatalogNotice = cards.Length == 0;
             PageText = _totalPages is { } total ? $"第 {_currentPage} / {total} 页" : $"第 {_currentPage} 页";
             CatalogMessage = cards.Length == 0
-                ? "没有找到符合条件的壁纸。"
+                ? page.FilteredPageEmpty && _hasNextPage ? "本页无匹配，可继续查找或调整筛选。" : "没有更多匹配的壁纸，请调整关键词或筛选。"
                 : page.ClientFiltered
                     ? "Steam 协议筛选暂不可用；当前页使用本地筛选，页数不精确。"
                     : "";
@@ -107,6 +163,8 @@ public partial class ShellViewModel
             if (_searchCoordinator.IsCurrent(request))
             {
                 CatalogMessage = exception.Message;
+                CatalogLoadFailed = true;
+                ShowCatalogNotice = true;
             }
         }
         finally
@@ -123,97 +181,101 @@ public partial class ShellViewModel
     [RelayCommand]
     private async Task PreviousPageAsync()
     {
-        if (_currentPage <= 1)
+        if (!CanPreviousPage)
         {
             return;
         }
 
-        _currentPage--;
-        await SearchAsync();
+        await SearchAsync(_currentPage - 1);
     }
 
     [RelayCommand]
     private async Task NextPageAsync()
     {
-        if (_totalPages is { } total && _currentPage >= total)
+        if (!CanNextPage)
         {
             return;
         }
 
-        _currentPage++;
-        await SearchAsync();
+        await SearchAsync(_currentPage + 1);
     }
 
     [RelayCommand]
     private async Task OpenDirectAsync()
     {
+        var input = DirectInput;
+        DirectError = "";
         if (!_services.CatalogService.TryParsePublishedFileId(DirectInput, out var id))
         {
-            CatalogMessage = "请输入有效的 Steam 创意工坊链接或项目 ID。";
+            DirectError = "请输入创意工坊链接或纯数字 ID，例如 1234567890。";
             return;
         }
 
         try
         {
-            var item = (await _services.CatalogService.GetDetailsAsync([id])).SingleOrDefault();
+            var item = (await _services.CatalogService.GetDetailsAsync([id], _lifetime.Token)).SingleOrDefault();
+            if (input != DirectInput || _disposed) return;
             if (item is null)
             {
-                CatalogMessage = "项目可能已删除、设为私有或无权访问。";
+                DirectError = "项目可能已删除、设为私有或无权访问。";
                 return;
             }
 
+            ShowCatalogNotice = false;
             var card = new WallpaperCardViewModel(item);
             var existing = Wallpapers.FirstOrDefault(value => value.PublishedFileId == id);
             if (existing is null)
             {
                 Wallpapers.Insert(0, card);
                 SelectedWallpaper = card;
-                await LoadPreviewAsync(card, CancellationToken.None);
+                await LoadPreviewAsync(card, _lifetime.Token);
             }
             else
             {
                 SelectedWallpaper = existing;
             }
 
-            CatalogMessage = "";
         }
         catch (Exception exception)
         {
-            CatalogMessage = exception.Message;
+            if (input == DirectInput && !_disposed) DirectError = exception.Message;
         }
     }
 
     [RelayCommand]
     private async Task DownloadSelectedAsync()
     {
-        if (SelectedWallpaper is null)
+        var selected = SelectedWallpaper;
+        if (selected is null)
         {
             return;
         }
 
         if (!CanDownload)
         {
-            var message = _services.SessionService.Snapshot.State == SteamSessionState.LicenseMissing
-                ? "当前账号未拥有 Wallpaper Engine。"
-                : "请先使用 Steam 手机应用扫码登录。";
-            StatusMessage = message;
-            CatalogMessage = message;
+            await ResolveSessionCommand.ExecuteAsync(null);
             return;
         }
 
         if (string.IsNullOrWhiteSpace(DownloadRoot))
         {
-            StatusMessage = "请先在设置中选择下载目录。";
-            CatalogMessage = StatusMessage;
+            OpenSettings();
             return;
         }
 
         try
         {
-            await _services.QueueService.EnqueueAsync(SelectedWallpaper.Item, DownloadRoot);
-            StatusMessage = $"已加入下载队列：{SelectedWallpaper.Title}";
+            var job = await _services.QueueService.EnqueueAsync(selected.Item, DownloadRoot);
+            if (!string.Equals(Path.GetDirectoryName(job.TargetDirectory), Path.TrimEndingDirectorySeparator(DownloadRoot),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                CatalogMessage = $"此项目已有任务，位置为 {job.TargetDirectory}";
+                RequestNotification("已有下载任务", CatalogMessage, AppNotificationKind.Information);
+                return;
+            }
+            StatusMessage = $"已加入下载队列：{selected.Title}";
             CatalogMessage = StatusMessage;
-            RequestNotification("已加入下载队列", SelectedWallpaper.Title, AppNotificationKind.Success);
+            RequestNotification("已加入下载队列", selected.Title, AppNotificationKind.Success);
         }
         catch (Exception exception)
         {
@@ -226,16 +288,17 @@ public partial class ShellViewModel
     [RelayCommand]
     private void CloseWallpaperDetails() => SelectedWallpaper = null;
 
-    private void UpdateBrowseFilterSettings()
+    private AppSettings WithBrowseFilters(AppSettings settings) => settings with
     {
-        _services.Settings.ExactSearch = _appliedExactSearch;
-        _services.Settings.BrowseSort = _appliedSort?.Value ?? WorkshopSort.Popular;
-        _services.Settings.BrowseTimeRange = _appliedTime?.Value ?? WorkshopTimeRange.Week;
-        _services.Settings.BrowseTypes = [.. _appliedTypes];
-        _services.Settings.BrowseResolutions = [.. _appliedResolutions];
-        _services.Settings.BrowseGenres = [.. _appliedGenres];
-        _services.Settings.BrowseAgeRatings = [.. _appliedAgeRatings];
-    }
+        AgeRating = _appliedAgeRatings.FirstOrDefault(AgeRating.Everyone),
+        ExactSearch = _appliedExactSearch,
+        BrowseSort = _appliedSort.Value,
+        BrowseTimeRange = _appliedTime.Value,
+        BrowseTypes = [.. _appliedTypes],
+        BrowseResolutions = [.. _appliedResolutions],
+        BrowseGenres = [.. _appliedGenres],
+        BrowseAgeRatings = [.. _appliedAgeRatings]
+    };
 
     private void CommitFilterDraft()
     {
@@ -247,6 +310,16 @@ public partial class ShellViewModel
         _appliedGenres = GenreFilterOptions.Where(option => option.IsSelected).Select(option => option.Value).ToArray();
         _appliedAgeRatings = AgeFilterOptions.Where(option => option.IsSelected).Select(option => option.Value).ToArray();
         UpdateActiveFilterCount();
+        var groups = new List<string> { _appliedSort.Label };
+        if (_appliedSort.Value == WorkshopSort.Popular) groups.Add(_appliedTime.Label);
+        if (_appliedExactSearch) groups.Add("精准匹配");
+        if (_appliedTypes.Length > 0 && _appliedTypes.Length < TypeFilterOptions.Count)
+            groups.Add(string.Join(" / ", TypeFilterOptions.Where(x => x.IsSelected).Select(x => x.Label)));
+        if (_appliedResolutions.Length > 0) groups.Add($"{_appliedResolutions.Length} 种分辨率");
+        if (_appliedGenres.Length > 0) groups.Add($"{_appliedGenres.Length} 个题材");
+        var age = _appliedAgeRatings.Length == 0 || _appliedAgeRatings.Length == AgeFilterOptions.Count
+            ? "全部分级（含成人）" : string.Join(" / ", AgeFilterOptions.Where(x => x.IsSelected).Select(x => x.Label));
+        FilterSummary = $"分级 · {age}     {string.Join("  ·  ", groups)}";
     }
 
     private void UpdateActiveFilterCount()
@@ -475,9 +548,4 @@ public partial class ShellViewModel
         return variance / visible * coverage;
     }
 
-    partial void OnSelectedSortChanged(FilterOption<WorkshopSort> value) => UpdateActiveFilterCount();
-
-    partial void OnSelectedTimeChanged(FilterOption<WorkshopTimeRange> value) => UpdateActiveFilterCount();
-
-    partial void OnIsExactSearchChanged(bool value) => UpdateActiveFilterCount();
 }

@@ -206,6 +206,77 @@ public sealed class WorkshopDownloadTests
         Assert.False(Directory.Exists(job.TargetDirectory + ".old"));
     }
 
+    [Fact]
+    public async Task CancelAfterUpdate_PreservesBackupWithPersonalFiles()
+    {
+        using var temp = new TempDirectory();
+        var client = new FakeContentClient(BuildManifest(301, ("data.bin", new byte[] { 1 }, 1)));
+        var service = new WorkshopDownloadService(client);
+        var job = CreateJob(temp.Path, 70);
+        await service.DownloadAsync(job, CreateItem(70, 301), 1);
+        await File.WriteAllTextAsync(Path.Combine(job.TargetDirectory, "notes.txt"), "keep");
+        client.SetManifest(BuildManifest(302, ("data.bin", new byte[] { 2 }, 1)));
+        await service.DownloadAsync(job, CreateItem(70, 302), 1);
+        var parent = Path.Combine(temp.Path, "downloads", ".wallpaper-downloader", "70");
+        Directory.CreateDirectory(Path.Combine(parent, "303"));
+
+        await service.RemoveStagingAsync(job);
+
+        Assert.False(Directory.Exists(Path.Combine(parent, "303")));
+        var backup = Assert.Single(Directory.GetDirectories(parent, "backup-*"));
+        Assert.Equal("keep", await File.ReadAllTextAsync(Path.Combine(backup, "notes.txt")));
+        Assert.True(File.Exists(Path.Combine(parent, "file-hashes.json")));
+    }
+
+    [Fact]
+    public async Task DownloadAsync_RejectsUnlistedStagingFilesBeforeWriting()
+    {
+        using var temp = new TempDirectory();
+        var client = new FakeContentClient(BuildManifest(304, ("data.bin", new byte[] { 1 }, 1)));
+        var job = CreateJob(temp.Path, 71);
+        var stage = Directory.CreateDirectory(Path.Combine(temp.Path, "downloads", ".wallpaper-downloader", "71", "304"));
+        await File.WriteAllTextAsync(Path.Combine(stage.FullName, "extra.txt"), "unexpected");
+        var error = await Assert.ThrowsAsync<DownloadException>(() =>
+            new WorkshopDownloadService(client).DownloadAsync(job, CreateItem(71, 304), 1));
+
+        Assert.Equal(DownloadErrorType.UnsafePath, error.ErrorType);
+        Assert.Empty(client.DownloadCounts);
+        Assert.Equal(1, client.Releases);
+        Assert.False(Directory.Exists(job.TargetDirectory));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task DownloadAsync_RejectsOverlapsAndGaps(int secondOffset)
+    {
+        using var temp = new TempDirectory();
+        var manifest = BuildManifest(305, ("data.bin", new byte[] { 1, 2, 3 }, 1));
+        var file = manifest.Files.Single();
+        var chunks = file.Chunks.ToArray();
+        chunks[1] = chunks[1] with { Offset = secondOffset };
+        var client = new FakeContentClient(manifest with { Files = [file with { Chunks = chunks }] });
+        var error = await Assert.ThrowsAsync<DownloadException>(() =>
+            new WorkshopDownloadService(client).DownloadAsync(CreateJob(temp.Path, 72), CreateItem(72, 305), 1));
+        Assert.Equal(DownloadErrorType.UnsupportedContent, error.ErrorType);
+        Assert.Empty(client.DownloadCounts);
+        Assert.Equal(1, client.Releases);
+    }
+
+    [Fact]
+    public async Task DownloadAsync_ReusesSameManifestWithoutRequestingChunksAgain()
+    {
+        using var temp = new TempDirectory();
+        var client = new FakeContentClient(BuildManifest(307, ("data.bin", new byte[] { 2, 3 }, 1)));
+        var job = CreateJob(temp.Path, 73);
+        var service = new WorkshopDownloadService(client);
+        await service.DownloadAsync(job, CreateItem(73, 307), 1);
+        await service.DownloadAsync(job, CreateItem(73, 307), 1);
+        Assert.Equal(2, client.DownloadCounts.Values.Sum());
+        Assert.Equal(2, client.Releases);
+        Assert.Equal(2, job.BytesDownloaded);
+    }
+
     private static DownloadJob CreateJob(string root, ulong id) => new()
     {
         PublishedFileId = id,
@@ -254,6 +325,9 @@ public sealed class WorkshopDownloadTests
         private int _maximumConcurrentDownloads;
 
         public FakeContentClient(ContentManifest manifest) => SetManifest(manifest);
+
+        public int Releases { get; private set; }
+        public void ReleaseManifest(ulong manifestId) => Releases++;
 
         public bool DelayOutOfOrder { get; init; }
         public string? CorruptChunkId { get; set; }

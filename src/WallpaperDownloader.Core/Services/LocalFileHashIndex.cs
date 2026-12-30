@@ -16,11 +16,18 @@ internal sealed class LocalFileHashIndex
         FileHashIndexDocument document)
     {
         _store = store;
-        _entries = document.Version == CurrentVersion
-            ? new Dictionary<string, FileHashIndexEntry>(
-                document.Files ?? [],
-                StringComparer.OrdinalIgnoreCase)
-            : new Dictionary<string, FileHashIndexEntry>(StringComparer.OrdinalIgnoreCase);
+        _entries = new Dictionary<string, FileHashIndexEntry>(StringComparer.OrdinalIgnoreCase);
+        if (document.Version == CurrentVersion && document.Files is not null)
+        {
+            foreach (var (key, value) in document.Files)
+            {
+                if (value is not null)
+                {
+                    _entries[key] = value;
+                }
+            }
+        }
+
         _changed = document.Version != CurrentVersion;
     }
 
@@ -49,17 +56,6 @@ internal sealed class LocalFileHashIndex
 
         sha1 = "";
         return false;
-    }
-
-    public void Set(string manifestPath, FileInfo file, string sha1)
-    {
-        _entries[NormalizePath(manifestPath)] = new FileHashIndexEntry
-        {
-            Length = file.Length,
-            LastWriteTimeUtcTicks = file.LastWriteTimeUtc.Ticks,
-            Sha1 = sha1
-        };
-        _changed = true;
     }
 
     public void ReplaceWithManifest(ContentManifest manifest, string projectRoot)

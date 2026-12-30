@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,7 +12,10 @@ public sealed class ThumbnailCacheService
     private static readonly TimeSpan AccessTimeRefreshInterval = TimeSpan.FromHours(6);
     private readonly HttpClient _httpClient;
     private readonly string _cacheDirectory;
-    private readonly long _sizeLimitBytes;
+    private long _sizeLimitBytes;
+
+    public void SetSizeLimit(long bytes) =>
+        Interlocked.Exchange(ref _sizeLimitBytes, Math.Max(16L * 1024 * 1024, bytes));
     private readonly SemaphoreSlim _downloadSlots;
     private readonly SemaphoreSlim _trimGate = new(1, 1);
     private static readonly TimeSpan FailureCacheDuration = TimeSpan.FromMinutes(2);
@@ -36,12 +40,12 @@ public sealed class ThumbnailCacheService
 
     public async Task<string?> GetAsync(Uri? source, CancellationToken cancellationToken = default)
     {
-        if (source is null || source.Scheme is not ("https" or "http"))
+        cancellationToken.ThrowIfCancellationRequested();
+        if (source is not { IsAbsoluteUri: true } || source.Scheme is not ("https" or "http"))
         {
             return null;
         }
 
-        Directory.CreateDirectory(_cacheDirectory);
         var extension = Path.GetExtension(source.AbsolutePath).ToLowerInvariant();
         if (extension is not (".jpg" or ".jpeg" or ".png" or ".webp" or ".gif"))
         {
@@ -85,6 +89,11 @@ public sealed class ThumbnailCacheService
             var result = await pending.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
             if (result is null && !pending.IsCancelled)
             {
+                if (_failedUntil.Count >= 2048)
+                {
+                    _failedUntil.Clear();
+                }
+
                 _failedUntil[path] = DateTimeOffset.UtcNow + FailureCacheDuration;
             }
 
@@ -144,7 +153,8 @@ public sealed class ThumbnailCacheService
             var total = files.Sum(file => file.Length);
             foreach (var file in files)
             {
-                if (total <= _sizeLimitBytes)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (total <= Volatile.Read(ref _sizeLimitBytes))
                 {
                     break;
                 }
@@ -168,7 +178,7 @@ public sealed class ThumbnailCacheService
         CancellationToken cancellationToken)
     {
         var slotAcquired = false;
-        var temporary = path + ".tmp";
+        var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
             await _downloadSlots.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -179,6 +189,10 @@ public sealed class ThumbnailCacheService
                 return path;
             }
 
+            Directory.CreateDirectory(_cacheDirectory);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            cancellationToken = timeout.Token;
             using var response = await _httpClient.GetAsync(
                     source,
                     HttpCompletionOption.ResponseHeadersRead,
@@ -193,19 +207,43 @@ public sealed class ThumbnailCacheService
             await using (var sourceStream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
             await using (var destination = new FileStream(
                              temporary,
-                             FileMode.Create,
+                             FileMode.CreateNew,
                              FileAccess.Write,
                              FileShare.None,
                              81920,
                              FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
-                await sourceStream.CopyToAsync(destination, cancellationToken).ConfigureAwait(false);
-                if (destination.Length > MaximumThumbnailBytes)
+                var buffer = ArrayPool<byte>.Shared.Rent(81920);
+                try
                 {
-                    return null;
+                    while (true)
+                    {
+                        var read = await sourceStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                        if (read == 0)
+                        {
+                            break;
+                        }
+
+                        if (destination.Position + read > MaximumThumbnailBytes)
+                        {
+                            return null;
+                        }
+
+                        await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                    }
+
+                    if (destination.Position == 0)
+                    {
+                        return null;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
                 }
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(temporary, path, overwrite: true);
             try
             {

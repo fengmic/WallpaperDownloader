@@ -16,7 +16,7 @@
     <Grid>
         <ui:NavigationView x:Name="RootNavigation"
                            PaneDisplayMode="Left"
-                           OpenPaneLength="144"
+                           OpenPaneLength="170"
                            CompactPaneLength="42"
                            IsBackButtonVisible="Collapsed"
                            IsPaneToggleVisible="True"
@@ -31,51 +31,36 @@
                                        TargetPageType="{x:Type pages:LibraryPage}"
                                        Icon="{ui:SymbolIcon Library24}" />
                 <ui:NavigationViewItem TargetPageType="{x:Type pages:DownloadsPage}"
-                                       Icon="{ui:SymbolIcon CloudArrowDown24}"
-                                       ToolTip="下载任务">
+                                       AutomationProperties.Name="{Binding QueueDescription}"
+                                       ToolTip="{Binding QueueDescription}">
+                    <ui:NavigationViewItem.Icon>
+                        <ui:SymbolIcon Symbol="CloudArrowDown24">
+                            <ui:SymbolIcon.Style>
+                                <Style TargetType="ui:SymbolIcon">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding HasFailed}" Value="True">
+                                            <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCriticalBrush}" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </ui:SymbolIcon.Style>
+                        </ui:SymbolIcon>
+                    </ui:NavigationViewItem.Icon>
                     <ui:NavigationViewItem.Content>
-                        <Grid Width="82" Margin="0,3,0,3">
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                            </Grid.RowDefinitions>
-
+                        <StackPanel Width="108" Margin="0,3">
+                            <TextBlock Text="下载任务" />
                             <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="下载任务" VerticalAlignment="Center" />
-                                <ui:Badge Margin="4,-5,0,0"
-                                          MinWidth="18"
-                                          Height="18"
-                                          Padding="4,0"
-                                          VerticalAlignment="Top"
-                                          Appearance="Primary"
-                                          Visibility="{Binding HasDownloadTasks, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                    <TextBlock Text="{Binding DownloadTaskCount}"
-                                               FontSize="10"
-                                               FontWeight="SemiBold"
-                                               HorizontalAlignment="Center"
-                                               VerticalAlignment="Center" />
-                                </ui:Badge>
+                                <TextBlock Text="{Binding DownloadTaskCount, StringFormat=活动 {0}}" FontSize="11" />
+                                <TextBlock Text="{Binding FailedDownloadCount, StringFormat=失败 {0}}" FontSize="11" Margin="8,0,0,0"
+                                           Foreground="{DynamicResource SystemFillColorCriticalBrush}"
+                                           Visibility="{Binding HasFailed, Converter={StaticResource BooleanToVisibilityConverter}}" />
                             </StackPanel>
-
-                            <Grid Grid.Row="1"
-                                  Margin="0,5,0,0"
-                                  Visibility="{Binding HasDownloadTasks, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="Auto" />
-                                </Grid.RowDefinitions>
-                                <ProgressBar Height="3"
-                                             Maximum="100"
-                                             Value="{Binding DownloadQueueProgress, Mode=OneWay}"
+                            <StackPanel Visibility="{Binding HasDownloadTasks, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                <ProgressBar Height="3" Maximum="100" Value="{Binding DownloadQueueProgress, Mode=OneWay}"
                                              IsIndeterminate="{Binding IsDownloadProgressIndeterminate}" />
-                                <TextBlock Grid.Row="1"
-                                           Margin="0,3,0,0"
-                                           Text="{Binding DownloadSpeedText}"
-                                           FontSize="10"
-                                           HorizontalAlignment="Right"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
-                            </Grid>
-                        </Grid>
+                                <TextBlock FontSize="11" Text="{Binding DownloadSpeedText}" HorizontalAlignment="Right" />
+                            </StackPanel>
+                        </StackPanel>
                     </ui:NavigationViewItem.Content>
                 </ui:NavigationViewItem>
             </ui:NavigationView.MenuItems>
@@ -83,8 +68,23 @@
             <ui:NavigationView.FooterMenuItems>
                 <ui:NavigationViewItem Content="{Binding SessionMenuText}"
                                        TargetPageType="{x:Type pages:SettingsPage}"
-                                       Icon="{ui:SymbolIcon Person24}"
-                                       ToolTip="{Binding SessionStatus}" />
+                                       ToolTip="{Binding SessionStatus}" AutomationProperties.Name="{Binding SessionStatus}">
+                    <ui:NavigationViewItem.Icon>
+                        <ui:SymbolIcon>
+                            <ui:SymbolIcon.Style>
+                                <Style TargetType="ui:SymbolIcon">
+                                    <Setter Property="Symbol" Value="Person24" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding SessionWarning}" Value="True">
+                                            <Setter Property="Foreground" Value="{DynamicResource SystemFillColorCriticalBrush}" />
+                                            <Setter Property="Symbol" Value="Warning24" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </ui:SymbolIcon.Style>
+                        </ui:SymbolIcon>
+                    </ui:NavigationViewItem.Icon>
+                </ui:NavigationViewItem>
                 <ui:NavigationViewItem Content="设置"
                                        TargetPageType="{x:Type pages:SettingsPage}"
                                        Icon="{ui:SymbolIcon Settings24}" />
@@ -93,7 +93,7 @@
 
         <ui:SnackbarPresenter x:Name="NotificationPresenter"
                               Panel.ZIndex="20"
-                              Margin="152,0,16,20"
+                              Margin="178,0,16,20"
                               VerticalAlignment="Bottom" />
 
         <ui:TitleBar x:Name="AppTitleBar"

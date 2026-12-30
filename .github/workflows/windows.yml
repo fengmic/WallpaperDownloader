@@ -1,0 +1,19 @@
+name: Windows build and test
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet restore WallpaperDownloader.sln
+      - run: dotnet build WallpaperDownloader.sln -c Release --no-restore -warnaserror
+      - run: dotnet test WallpaperDownloader.sln -c Release --no-build --logger trx
+      - run: ./scripts/publish.ps1 -NoRestore
+        shell: pwsh

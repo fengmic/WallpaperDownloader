@@ -9,6 +9,20 @@ namespace WallpaperDownloader.Tests;
 
 public sealed class WorkshopCatalogTests
 {
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    public void EmptyPage_OnlyAllowsAdvancingWhenLocalFiltersHidePossibleMatches(
+        bool filtered, bool last, bool canAdvance)
+    {
+        var page = new WorkshopPage([], 1, null, new Uri("https://example.invalid/"))
+        {
+            FilteredPageEmpty = filtered, SourceExhausted = last
+        };
+        Assert.Equal(canAdvance, page.CanContinue);
+    }
+
     [Fact]
     public void BuildBrowseUri_MapsFiltersAndPaging()
     {
@@ -416,6 +430,8 @@ public sealed class WorkshopCatalogTests
     [InlineData("https://evilsteamcommunity.com/sharedfiles/filedetails/?id=3782754696")]
     [InlineData("https://steamcommunity.com/discussions/?id=3782754696")]
     [InlineData("javascript:alert(1)")]
+    [InlineData("ftp://steamcommunity.com/sharedfiles/filedetails/?id=123")]
+    [InlineData("https://user@steamcommunity.com/sharedfiles/filedetails/?id=123")]
     public void TryParsePublishedFileId_RejectsInvalidInput(string input)
     {
         var service = new WorkshopCatalogService(new HttpClient(new StubHttpHandler(_ => throw new InvalidOperationException())));
@@ -483,6 +499,7 @@ public sealed class WorkshopCatalogTests
         var page = await service.BrowseAsync(new WorkshopQuery());
 
         Assert.Empty(page.Items);
+        Assert.False(page.CanContinue);
     }
 
     [Fact]
@@ -538,6 +555,31 @@ public sealed class WorkshopCatalogTests
         Assert.Equal(99UL, items.Single(item => item.PublishedFileId == 10).HContentFile);
         Assert.Equal("plain", items.Single(item => item.PublishedFileId == 10).Description);
         Assert.False(items.Single(item => item.PublishedFileId == 13).IsDownloadable);
+    }
+
+    [Fact]
+    public async Task Details_IgnoresUnrequestedAndDuplicateItems()
+    {
+        using var http = new HttpClient(new StubHttpHandler(_ => Json("""
+            {"response":{"publishedfiledetails":[
+                {"publishedfileid":"1","result":1,"consumer_app_id":431960},
+                {"publishedfileid":"2","result":1,"consumer_app_id":431960,"time_updated":999999999999},
+                {"publishedfileid":"2","result":1,"consumer_app_id":431960}
+            ]}}
+            """)));
+        var service = new WorkshopCatalogService(http);
+        Assert.Equal(2UL, Assert.Single(await service.GetDetailsAsync([2])).PublishedFileId);
+    }
+
+    [Fact]
+    public async Task Catalog_DoesNotTranslateUserCancellationIntoNetworkErrors()
+    {
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        using var http = new HttpClient(new StubHttpHandler(_ => throw new TaskCanceledException()));
+        var service = new WorkshopCatalogService(http);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.GetDetailsAsync([2], cancelled.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.BrowseAsync(new WorkshopQuery(), cancelled.Token));
     }
 
     private static string ReadFixture(string name) =>

@@ -7,6 +7,7 @@ namespace WallpaperDownloader.Core.Services;
 
 public sealed class LocalLibraryService
 {
+    private readonly SemaphoreSlim _scanGate = new(1, 1);
     private readonly AtomicJsonStore<List<LocalWallpaperProject>> _store;
     private readonly Dictionary<string, CachedProject> _parseCache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -20,21 +21,35 @@ public sealed class LocalLibraryService
         IEnumerable<DownloadJob> jobs,
         CancellationToken cancellationToken = default)
     {
+        await _scanGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await ScanCoreAsync(downloadRoot, jobs, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _scanGate.Release();
+        }
+    }
+
+    private async Task<IReadOnlyList<LocalWallpaperProject>> ScanCoreAsync(
+        string downloadRoot, IEnumerable<DownloadJob> jobs, CancellationToken cancellationToken)
+    {
         if (string.IsNullOrWhiteSpace(downloadRoot) || !Directory.Exists(downloadRoot))
         {
-            return await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
+            return [];
         }
 
-        var jobsById = jobs
+        downloadRoot = Path.GetFullPath(downloadRoot);
+        var jobsByPath = jobs
             .Where(job => job.Status == DownloadJobStatus.Completed)
-            .GroupBy(job => job.PublishedFileId)
-            .ToDictionary(group => group.Key, group => group.OrderByDescending(job => job.UpdatedAt).First());
+            .GroupBy(job => job.TargetDirectory, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.MaxBy(job => job.UpdatedAt), StringComparer.OrdinalIgnoreCase);
         var previousProjects = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
         var previous = previousProjects
-            .GroupBy(project => project.PublishedFileId)
-            .ToDictionary(
-                group => group.Key,
-                group => group.OrderByDescending(project => project.DownloadedAt).First());
+            .Where(project => !string.IsNullOrEmpty(project?.Directory))
+            .GroupBy(project => project.Directory, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.MaxBy(project => project.DownloadedAt), StringComparer.OrdinalIgnoreCase);
         var projects = new List<LocalWallpaperProject>();
         foreach (var directory in Directory.EnumerateDirectories(downloadRoot))
         {
@@ -46,31 +61,49 @@ public sealed class LocalLibraryService
                 continue;
             }
 
-            jobsById.TryGetValue(publishedFileId, out var job);
-            previous.TryGetValue(publishedFileId, out var oldProject);
-            var manifestId = job?.ManifestId ?? oldProject?.ManifestId ?? 0;
-            var downloadedAt = job?.UpdatedAt ?? oldProject?.DownloadedAt ?? Directory.GetLastWriteTimeUtc(directory);
-            var directoryWriteTime = Directory.GetLastWriteTimeUtc(directory);
-            if (_parseCache.TryGetValue(directory, out var cached) &&
-                cached.DirectoryWriteTimeUtc == directoryWriteTime &&
-                cached.Project.ManifestId == manifestId &&
-                cached.Project.DownloadedAt == downloadedAt)
+            try
             {
-                projects.Add(cached.Project);
-                continue;
-            }
+                ProjectDirectoryGuard.ResolveDirectChild(downloadRoot, directory);
+                jobsByPath.TryGetValue(directory, out var job);
+                previous.TryGetValue(directory, out var oldProject);
+                var manifestId = job?.ManifestId ?? oldProject?.ManifestId ?? 0;
+                var downloadedAt = job?.UpdatedAt ?? oldProject?.DownloadedAt ?? Directory.GetLastWriteTimeUtc(directory);
+                var directoryWriteTime = Directory.GetLastWriteTimeUtc(directory);
+                var metadata = new FileInfo(Path.Combine(directory, "project.json"));
+                var metadataTime = metadata.LastWriteTimeUtc;
+                var metadataSize = metadata.Exists ? metadata.Length : -1;
+                if (_parseCache.TryGetValue(directory, out var cached) &&
+                    cached.DirectoryWriteTimeUtc == directoryWriteTime &&
+                    cached.MetadataTime == metadataTime && cached.MetadataSize == metadataSize &&
+                    IsAvailable(directory, cached.Project.MainFile) && IsAvailable(directory, cached.Project.PreviewFile) &&
+                    cached.Project.ManifestId == manifestId &&
+                    cached.Project.DownloadedAt == downloadedAt)
+                {
+                    projects.Add(cached.Project);
+                    continue;
+                }
 
-            var parsed = await ParseProjectAsync(
-                directory,
-                publishedFileId,
-                manifestId,
-                downloadedAt,
-                cancellationToken).ConfigureAwait(false);
-            _parseCache[directory] = new CachedProject(directoryWriteTime, parsed);
-            projects.Add(parsed);
+                var parsed = await ParseProjectAsync(
+                    directory,
+                    publishedFileId,
+                    manifestId,
+                    downloadedAt,
+                    cancellationToken).ConfigureAwait(false);
+                _parseCache[directory] = new CachedProject(directoryWriteTime, metadataTime, metadataSize, parsed);
+                projects.Add(parsed);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                // A moved, unreadable or linked folder must not hide other projects.
+                _parseCache.Remove(directory);
+            }
         }
 
-        projects.Sort((left, right) => right.DownloadedAt.CompareTo(left.DownloadedAt));
+        projects.Sort((left, right) =>
+        {
+            var byDate = right.DownloadedAt.CompareTo(left.DownloadedAt);
+            return byDate != 0 ? byDate : StringComparer.OrdinalIgnoreCase.Compare(left.Directory, right.Directory);
+        });
         if (!projects.SequenceEqual(previousProjects))
         {
             await _store.SaveAsync(projects, cancellationToken).ConfigureAwait(false);
@@ -119,7 +152,11 @@ public sealed class LocalLibraryService
         {
             try
             {
-                await using var stream = File.OpenRead(projectJson);
+                await using var stream = File.OpenRead(ProjectDirectoryGuard.ResolveFileUnderProject(directory, projectJson));
+                if (stream.Length > 8 * 1024 * 1024)
+                {
+                    throw new InvalidDataException("项目元数据过大。");
+                }
                 using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
                 var root = document.RootElement;
@@ -128,21 +165,27 @@ public sealed class LocalLibraryService
                 mainFile = ResolveOptionalFile(directory, ReadString(root, "file"));
                 previewFile = ResolveOptionalFile(directory, ReadString(root, "preview"));
             }
-            catch (Exception exception) when (exception is JsonException or IOException or InvalidDataException)
+            catch (Exception exception) when (exception is JsonException or IOException or InvalidDataException or UnauthorizedAccessException)
             {
                 type = "unknown";
             }
         }
 
-        previewFile ??= Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly)
+        IEnumerable<string> TopFiles() => Directory.EnumerateFiles(directory, "*", new EnumerationOptions
+        {
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = true
+        });
+
+        previewFile ??= TopFiles()
             .FirstOrDefault(MediaFileTypes.IsImage);
         if (mainFile is null && type == "scene")
         {
-            mainFile = Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly)
+            mainFile = TopFiles()
                 .FirstOrDefault(path => Path.GetExtension(path).Equals(".pkg", StringComparison.OrdinalIgnoreCase));
         }
 
-        mainFile ??= Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly)
+        mainFile ??= TopFiles()
             .FirstOrDefault(path => MediaFileTypes.IsImage(path) || MediaFileTypes.IsKnownVideo(path));
         if (type == "unknown" && mainFile is not null)
         {
@@ -161,7 +204,7 @@ public sealed class LocalLibraryService
     }
 
     private static string? ReadString(JsonElement root, string name) =>
-        root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+        root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString()
             : null;
 
@@ -173,8 +216,12 @@ public sealed class LocalLibraryService
         }
 
         var path = ManifestPath.ResolveUnderRoot(root, relativePath);
-        return File.Exists(path) ? path : null;
+        return File.Exists(path) ? ProjectDirectoryGuard.ResolveFileUnderProject(root, path) : null;
     }
 
-    private sealed record CachedProject(DateTime DirectoryWriteTimeUtc, LocalWallpaperProject Project);
+    private static bool IsAvailable(string directory, string? file) =>
+        file is null || File.Exists(ProjectDirectoryGuard.ResolveFileUnderProject(directory, file));
+
+    private sealed record CachedProject(
+        DateTime DirectoryWriteTimeUtc, DateTime MetadataTime, long MetadataSize, LocalWallpaperProject Project);
 }

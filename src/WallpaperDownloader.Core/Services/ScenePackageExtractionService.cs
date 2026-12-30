@@ -51,26 +51,27 @@ public sealed class ScenePackageExtractionService : IPackageExtractionService
         }
 
         var stagingRoot = Path.Combine(downloadRoot, ".wallpaper-downloader");
-        var stagingParent = Path.Combine(stagingRoot, "extraction");
         EnsureDirectoryIsNotReparsePoint(stagingRoot);
-        EnsureDirectoryIsNotReparsePoint(stagingParent);
-        EnsureFreeSpace(stagingParent, new FileInfo(packagePath).Length);
-        Directory.CreateDirectory(stagingParent);
+        EnsureFreeSpace(stagingRoot, new FileInfo(packagePath).Length);
+        Directory.CreateDirectory(stagingRoot);
         EnsureDirectoryIsNotReparsePoint(stagingRoot);
-        EnsureDirectoryIsNotReparsePoint(stagingParent);
         TryMarkHidden(stagingRoot);
 
-        var stagingDirectory = Path.Combine(
-            stagingParent,
-            $"{project.PublishedFileId}-{Guid.NewGuid():N}");
-        var rawOutputDirectory = Path.Combine(stagingDirectory, "raw");
+        // RePKG uses this path as its Win32 working directory. Leave room for nested media files.
+        var rawOutputDirectory = Path.Combine(stagingRoot, $"pkg-{RandomNumberGenerator.GetHexString(16)}");
+        if (Path.Exists(rawOutputDirectory))
+        {
+            throw new IOException("提取临时目录已被占用，请重试。");
+        }
         Directory.CreateDirectory(rawOutputDirectory);
+        EnsureDirectoryIsNotReparsePoint(rawOutputDirectory);
 
         try
         {
             await _backend.ExtractAsync(packagePath, rawOutputDirectory, cancellationToken).ConfigureAwait(false);
+            EnsureDirectoryIsNotReparsePoint(rawOutputDirectory);
             EnsureNoReparsePoints(rawOutputDirectory);
-            ValidateOutputBounds(rawOutputDirectory);
+            ValidateOutputBounds(rawOutputDirectory, cancellationToken);
             var mediaFiles = KeepMediaFilesOnly(rawOutputDirectory, cancellationToken);
             if (mediaFiles.Count == 0)
             {
@@ -79,12 +80,14 @@ public sealed class ScenePackageExtractionService : IPackageExtractionService
 
             var totalBytes = mediaFiles.Sum(file => file.Length);
             var outputDirectory = Path.Combine(projectDirectory, OutputDirectoryName);
+            cancellationToken.ThrowIfCancellationRequested();
+            ProjectDirectoryGuard.ResolveDirectChild(downloadRoot, projectDirectory);
             CommitOutput(rawOutputDirectory, outputDirectory);
             return new PackageExtractionResult(outputDirectory, mediaFiles.Count, totalBytes);
         }
         finally
         {
-            TryDeleteDirectory(stagingDirectory);
+            TryDeleteDirectory(rawOutputDirectory);
         }
     }
 
@@ -142,12 +145,13 @@ public sealed class ScenePackageExtractionService : IPackageExtractionService
         return mediaFiles;
     }
 
-    private static void ValidateOutputBounds(string outputDirectory)
+    private static void ValidateOutputBounds(string outputDirectory, CancellationToken cancellationToken)
     {
         var fileCount = 0;
         long totalBytes = 0;
         foreach (var path in Directory.EnumerateFiles(outputDirectory, "*", SearchOption.AllDirectories))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var info = new FileInfo(path);
             fileCount++;
             if (fileCount > MaximumOutputFileCount || info.Length > MaximumSingleOutputFileBytes ||
@@ -323,9 +327,6 @@ internal sealed class RePkgCliExtractionBackend : IRePkgExtractionBackend
 
     private readonly string _toolPath;
     private readonly IPackageProcessLimiter _limiter;
-    private readonly SemaphoreSlim _toolVerificationGate = new(1, 1);
-    private long _verifiedToolLength = -1;
-    private DateTime _verifiedToolWriteTimeUtc;
 
     public RePkgCliExtractionBackend(string toolPath)
         : this(toolPath, new PackageProcessLimiter())
@@ -349,8 +350,20 @@ internal sealed class RePkgCliExtractionBackend : IRePkgExtractionBackend
         }
 
         RePkgPackageValidator.Validate(packagePath, outputDirectory);
-        await VerifyToolAsync(cancellationToken).ConfigureAwait(false);
+        // Keep the verified executable open without write/delete sharing through process creation.
+        await using var tool = new FileStream(_toolPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+            81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var hash = Convert.ToHexString(await SHA256.HashDataAsync(tool, cancellationToken).ConfigureAwait(false));
+        if (!hash.Equals(ExpectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException("PKG 提取组件校验失败，请重新解压应用发布包。");
+        }
         Directory.CreateDirectory(outputDirectory);
+
+        if (Path.GetFullPath(outputDirectory).Length >= 260)
+        {
+            throw new PathTooLongException("RePKG 工作目录路径过长，请改用较短的壁纸下载目录。");
+        }
 
         var startInfo = new ProcessStartInfo
         {
@@ -407,45 +420,6 @@ internal sealed class RePkgCliExtractionBackend : IRePkgExtractionBackend
         {
             await StopProcessAsync(process).ConfigureAwait(false);
             throw;
-        }
-    }
-
-    private async Task VerifyToolAsync(CancellationToken cancellationToken)
-    {
-        if (!File.Exists(_toolPath))
-        {
-            throw new FileNotFoundException("缺少 PKG 提取组件 RePKG.exe。", _toolPath);
-        }
-
-        var info = new FileInfo(_toolPath);
-        await _toolVerificationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            info.Refresh();
-            if (info.Length == _verifiedToolLength && info.LastWriteTimeUtc == _verifiedToolWriteTimeUtc)
-            {
-                return;
-            }
-
-            await using var stream = new FileStream(
-                _toolPath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                81920,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
-            var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false));
-            if (!hash.Equals(ExpectedSha256, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidDataException("PKG 提取组件校验失败，请重新解压应用发布包。");
-            }
-
-            _verifiedToolLength = info.Length;
-            _verifiedToolWriteTimeUtc = info.LastWriteTimeUtc;
-        }
-        finally
-        {
-            _toolVerificationGate.Release();
         }
     }
 

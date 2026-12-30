@@ -45,7 +45,14 @@ The app talks to Steam directly through [SteamKit2](https://github.com/SteamRE/S
 - **Local media preview** — images, animated GIFs, and Windows-decodable videos preview directly in-app; GIF thumbnails play automatically.
 - **Scene wallpaper extraction** — bundled [RePKG](https://github.com/notscuffed/repkg) extracts embedded images, videos, and converted textures to a `pkg提取` folder inside the project.
 - **Recycle Bin integration** — the "Downloaded" page can move entire projects to the Windows Recycle Bin and clean up the corresponding task records.
-- **Storage policy** — thumbnail cache is capped at 512 MB; settings, queue, and local indexes use atomic JSON writes.
+- **Storage policy** — the thumbnail cache defaults to 512 MB and is trimmed periodically. Settings lets you change the cache size and parallel chunks (1–16). Each preview is limited to 32 MB. Settings, the queue and local indexes use atomic JSON writes.
+
+## Using 0.2.0
+
+- **Discover** — Filters take effect when applied. Esc dismisses the filter panel first, then closes details and returns focus to the card.
+- **Downloads** — Filter failed jobs by cause. Use Ctrl or Shift to select multiple jobs, or select all visible jobs and retry together. The queue waits for a verified Steam session and license. Removing a job discards partial progress and keeps completed wallpaper files.
+- **Library** — Press Ctrl+F to search by title or Workshop ID. Filter by type, sort, or jump to a page. Video previews support pause, seeking, and mute.
+- **Settings** — A new download folder takes effect immediately. Other changes can be reverted before saving.
 
 ## Quick Start
 
@@ -89,6 +96,10 @@ dotnet test WallpaperDownloader.sln
 - `src/WallpaperDownloader.Core` — catalog, authentication, Steam CDN, downloading, and persistence.
 - `src/WallpaperDownloader.App` — WPF-UI desktop interface.
 - `tests/WallpaperDownloader.Tests` — xUnit tests for sample parsing and download reliability.
+
+The publish script checks RePKG and ZIP contents, writes a SHA-256 file and moves existing builds to a previous-* folder under artifacts. Use -NoRestore after restoring dependencies.
+
+Library updates retain the selected folder even after title changes. If ownership is uncertain, files are missing from the index, or file sizes or timestamps differ, the previous folder is kept under .wallpaper-downloader/<ID>/backup-*. Canceling a job leaves these backups intact. They are separate from the thumbnail cache.
 
 Publish output is written to `artifacts\WallpaperDownloader-win-x64\` along with a same-named ZIP. `SteamKit2.dll` is shipped as a separate, dynamically linked library to satisfy the LGPL-2.1 dynamic-linking exception.
 

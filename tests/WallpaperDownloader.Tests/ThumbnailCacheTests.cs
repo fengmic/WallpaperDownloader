@@ -64,6 +64,56 @@ public sealed class ThumbnailCacheTests
         Assert.True(File.Exists(path));
     }
 
+    [Fact]
+    public async Task Cache_StopsStreamingOverLimitEvenWithoutLength()
+    {
+        using var temp = new TempDirectory();
+        using var stream = new GeneratedStream(64 * 1024 * 1024);
+        using var client = new HttpClient(new StreamHandler(stream));
+        var cache = new ThumbnailCacheService(client, temp.Path, 128L * 1024 * 1024);
+        Assert.Null(await cache.GetAsync(new Uri("https://example.invalid/large.jpg")));
+        Assert.InRange(stream.BytesRead, 32 * 1024 * 1024, 33 * 1024 * 1024);
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public async Task Cache_RejectsEmptyAndRelativePreviews()
+    {
+        using var temp = new TempDirectory();
+        using var client = new HttpClient(new StreamHandler(new MemoryStream()));
+        var cache = new ThumbnailCacheService(client, temp.Path, 16L * 1024 * 1024);
+        Assert.Null(await cache.GetAsync(new Uri("relative.png", UriKind.Relative)));
+        Assert.Null(await cache.GetAsync(new Uri("https://example.invalid/empty.jpg")));
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    private sealed class StreamHandler(Stream stream) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) });
+    }
+
+    private sealed class GeneratedStream(int length) : Stream
+    {
+        public int BytesRead { get; private set; }
+        public override bool CanSeek => false;
+        public override bool CanRead => true;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var read = Math.Min(count, length - BytesRead);
+            buffer.AsSpan(offset, read).Clear();
+            BytesRead += read;
+            return read;
+        }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         var timeout = DateTime.UtcNow.AddSeconds(2);

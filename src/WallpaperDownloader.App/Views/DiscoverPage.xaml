@@ -7,15 +7,21 @@
       Loaded="OnDiscoverPageLoaded"
       Unloaded="OnDiscoverPageUnloaded"
       SizeChanged="OnDiscoverPageSizeChanged"
-      Background="Transparent">
-    <Grid Margin="10,8,10,12">
+      Background="Transparent" Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+    <Grid Margin="20,16,20,12">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <Grid x:Name="SearchToolbar" Grid.Row="0" Margin="0,0,0,6">
+        <StackPanel>
+        <DockPanel Margin="0,0,0,10">
+            <TextBlock Text="发现" Style="{StaticResource PageTitleStyle}" Margin="0,0,14,0" />
+            <TextBlock Text="{Binding FilterSummary}" ToolTip="{Binding FilterSummary}" TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+        </DockPanel>
+        <Grid x:Name="SearchToolbar" Margin="0,0,0,6">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="2*" MinWidth="220" />
                 <ColumnDefinition Width="Auto" />
@@ -24,7 +30,7 @@
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <ui:TextBox Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}"
+            <ui:TextBox AutomationProperties.Name="搜索创意工坊" Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}"
                         PlaceholderText="搜索创意工坊"
                         VerticalContentAlignment="Center">
                 <ui:TextBox.InputBindings>
@@ -35,8 +41,8 @@
                        Margin="8,0,0,0"
                        Command="{Binding SearchCurrentCommand}"
                        Icon="{ui:SymbolIcon Search24}"
-                       ToolTip="搜索" />
-            <ui:TextBox Grid.Column="3"
+                       AutomationProperties.Name="搜索" ToolTip="搜索" />
+            <ui:TextBox Grid.Column="3" AutomationProperties.Name="创意工坊链接或 ID"
                         Text="{Binding DirectInput, UpdateSourceTrigger=PropertyChanged}"
                         PlaceholderText="创意工坊链接或 ID"
                         VerticalContentAlignment="Center">
@@ -48,7 +54,7 @@
                        Margin="8,0,0,0"
                        Command="{Binding OpenDirectCommand}"
                        Icon="{ui:SymbolIcon Open24}"
-                       ToolTip="打开项目" />
+                       AutomationProperties.Name="打开项目" ToolTip="打开项目" />
             <ui:Button x:Name="FilterButton"
                        Grid.Column="5"
                        Margin="8,0,0,0"
@@ -71,7 +77,12 @@
             </ui:Button>
         </Grid>
 
-        <Popup x:Name="FilterPopup"
+        <TextBlock Text="{Binding DirectError}" TextWrapping="Wrap" HorizontalAlignment="Right"
+                   Foreground="{DynamicResource SystemFillColorCriticalBrush}" Margin="0,0,0,6"
+                   Visibility="{Binding HasDirectError, Converter={StaticResource BooleanToVisibilityConverter}}" />
+        </StackPanel>
+
+        <Popup x:Name="FilterPopup" Closed="OnFilterClosed" PreviewKeyDown="OnHostWindowPreviewKeyDown"
                Grid.Row="0"
                Placement="Bottom"
                PlacementTarget="{Binding ElementName=SearchToolbar}"
@@ -99,7 +110,7 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <ComboBox x:Name="SortFilterComboBox"
+                        <ComboBox x:Name="SortFilterComboBox" AutomationProperties.Name="排序"
                                   Width="116"
                                   Margin="0,0,8,0"
                                   ItemsSource="{Binding SortOptions}"
@@ -107,7 +118,7 @@
                                   PreviewMouseLeftButtonDown="OnFilterComboBoxPreviewMouseLeftButtonDown"
                                   DropDownOpened="OnFilterComboBoxDropDownOpened"
                                   DropDownClosed="OnFilterComboBoxDropDownClosed" />
-                        <ComboBox x:Name="TimeFilterComboBox"
+                        <ComboBox x:Name="TimeFilterComboBox" AutomationProperties.Name="时间范围"
                                   Grid.Column="1"
                                   Width="126"
                                   Margin="0,0,8,0"
@@ -130,14 +141,16 @@
                                        Content="重置"
                                        Icon="{ui:SymbolIcon ArrowReset24}" />
                             <ui:Button Click="OnApplyFiltersClick"
-                                       Command="{Binding ApplyFiltersCommand}"
                                        Content="应用筛选"
                                        Icon="{ui:SymbolIcon Filter24}"
                                        Appearance="Primary" />
                         </StackPanel>
                     </Grid>
 
-                    <Grid Grid.Row="1" Margin="0,12,0,0">
+                    <StackPanel Grid.Row="1">
+                    <TextBlock Margin="0,10,0,0" FontSize="12" TextWrapping="Wrap"
+                               Text="同组任选其一，各组同时满足。类型、分辨率和题材不选即不限。年龄未选或全选包含成人内容。" />
+                    <Grid Margin="0,10,0,0">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="0.85*" />
                             <ColumnDefinition Width="1.35*" />
@@ -146,7 +159,11 @@
                         </Grid.ColumnDefinitions>
 
                         <StackPanel Margin="0,0,12,0">
-                            <TextBlock Text="类型" FontSize="12" FontWeight="SemiBold" />
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Content="清空" Padding="5,2" FontSize="11"
+                                        AutomationProperties.Name="重置类型" Command="{Binding ClearFacetCommand}" CommandParameter="类型" />
+                                <TextBlock Text="类型" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </DockPanel>
                             <ItemsControl ItemsSource="{Binding TypeFilterOptions}">
                                 <ItemsControl.ItemsPanel>
                                     <ItemsPanelTemplate>
@@ -166,7 +183,11 @@
                         </StackPanel>
 
                         <StackPanel Grid.Column="1" Margin="0,0,12,0">
-                            <TextBlock Text="分辨率" FontSize="12" FontWeight="SemiBold" />
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Content="清空" Padding="5,2" FontSize="11"
+                                        AutomationProperties.Name="重置分辨率" Command="{Binding ClearFacetCommand}" CommandParameter="分辨率" />
+                                <TextBlock Text="分辨率" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </DockPanel>
                             <ItemsControl ItemsSource="{Binding ResolutionFilterOptions}">
                                 <ItemsControl.ItemsPanel>
                                     <ItemsPanelTemplate>
@@ -186,7 +207,11 @@
                         </StackPanel>
 
                         <StackPanel Grid.Column="2" Margin="0,0,12,0">
-                            <TextBlock Text="题材" FontSize="12" FontWeight="SemiBold" />
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Content="清空" Padding="5,2" FontSize="11"
+                                        AutomationProperties.Name="重置题材" Command="{Binding ClearFacetCommand}" CommandParameter="题材" />
+                                <TextBlock Text="题材" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </DockPanel>
                             <ItemsControl ItemsSource="{Binding GenreFilterOptions}">
                                 <ItemsControl.ItemsPanel>
                                     <ItemsPanelTemplate>
@@ -206,7 +231,11 @@
                         </StackPanel>
 
                         <StackPanel Grid.Column="3">
-                            <TextBlock Text="年龄分级" FontSize="12" FontWeight="SemiBold" />
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Content="默认" Padding="5,2" FontSize="11"
+                                        AutomationProperties.Name="重置年龄分级" Command="{Binding ClearFacetCommand}" CommandParameter="年龄分级" />
+                                <TextBlock Text="年龄分级" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            </DockPanel>
                             <ItemsControl ItemsSource="{Binding AgeFilterOptions}">
                                 <ItemsControl.ItemsPanel>
                                     <ItemsPanelTemplate>
@@ -225,6 +254,7 @@
                             </ItemsControl>
                         </StackPanel>
                     </Grid>
+                    </StackPanel>
                 </Grid>
             </Border>
         </Popup>
@@ -239,17 +269,17 @@
                        Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                        TextTrimming="CharacterEllipsis" />
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                <ui:Button Command="{Binding PreviousPageCommand}"
+                <ui:Button Command="{Binding PreviousPageCommand}" IsEnabled="{Binding CanPreviousPage}"
                            Icon="{ui:SymbolIcon ChevronLeft24}"
-                           ToolTip="上一页" />
+                           AutomationProperties.Name="上一页" ToolTip="上一页" />
                 <TextBlock Text="{Binding PageText}"
                            Margin="12,0"
                            MinWidth="96"
                            TextAlignment="Center"
                            VerticalAlignment="Center" />
-                <ui:Button Command="{Binding NextPageCommand}"
+                <ui:Button Command="{Binding NextPageCommand}" IsEnabled="{Binding CanNextPage}"
                            Icon="{ui:SymbolIcon ChevronRight24}"
-                           ToolTip="下一页" />
+                           AutomationProperties.Name="下一页" ToolTip="下一页" />
             </StackPanel>
             <ProgressBar Height="3"
                          Grid.ColumnSpan="2"
@@ -264,7 +294,7 @@
                 <ColumnDefinition x:Name="DetailsColumn" Width="220" />
             </Grid.ColumnDefinitions>
 
-            <ListBox x:Name="WallpaperList"
+            <ListBox x:Name="WallpaperList" SelectionChanged="OnCardFocus" AutomationProperties.Name="壁纸搜索结果"
                      ItemsSource="{Binding Wallpapers}"
                      SelectedItem="{Binding SelectedWallpaper}"
                      ScrollViewer.CanContentScroll="True"
@@ -276,13 +306,15 @@
                      Background="Transparent">
                 <ListBox.ItemsPanel>
                     <ItemsPanelTemplate>
-                        <ui:VirtualizingWrapPanel ItemSize="160,132"
-                                                  StretchItems="True"
+                        <ui:VirtualizingWrapPanel ItemSize="164,154"
+                                                  StretchItems="False"
                                                   SpacingMode="Uniform" />
                     </ItemsPanelTemplate>
                 </ListBox.ItemsPanel>
                 <ListBox.ItemContainerStyle>
                     <Style TargetType="ListBoxItem">
+                        <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
+                        <Setter Property="ToolTip" Value="{Binding AccessibleName}" />
                         <Setter Property="Padding" Value="0" />
                         <Setter Property="Margin" Value="3" />
                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -291,9 +323,10 @@
                 </ListBox.ItemContainerStyle>
                 <ListBox.ItemTemplate>
                     <DataTemplate>
-                        <Border Height="128"
+                        <Border Height="146" Width="156"
+                                TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}"
                                 Style="{StaticResource WallpaperCardStyle}"
-                                ToolTip="{Binding Title}">
+                                ToolTip="{Binding AccessibleName}">
                             <Grid>
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="90" />
@@ -342,7 +375,7 @@
 
             <Border x:Name="DetailsPanel"
                     Grid.Column="1"
-                    Width="208"
+                    MinWidth="0"
                     Margin="12,0,0,0"
                     Padding="12,0,0,0"
                     Background="{DynamicResource ApplicationBackgroundBrush}"
@@ -351,14 +384,14 @@
                     Visibility="{Binding HasSelectedWallpaper, Converter={StaticResource BooleanToVisibilityConverter}}">
                 <Grid>
                     <Grid.RowDefinitions>
-                        <RowDefinition Height="108" />
+                        <RowDefinition x:Name="PreviewRow" Height="98" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
-                    <Border Style="{StaticResource WallpaperCardStyle}">
+                    <Border x:Name="DetailsPreview" Style="{StaticResource WallpaperCardStyle}">
                         <Grid>
                             <Image Source="{Binding SelectedWallpaper.PreviewImage}"
                                    Stretch="Uniform"
@@ -370,6 +403,9 @@
                                    RenderOptions.BitmapScalingMode="HighQuality" />
                         </Grid>
                     </Border>
+                    <ui:Button x:Name="ExpandDescription" Grid.Row="0" HorizontalAlignment="Left"
+                               VerticalAlignment="Top" Margin="6,6,0,0" Height="30" Padding="8,2"
+                               FontSize="12" Content="展开描述" Click="OnExpandDescription" />
                     <ui:Button Grid.Row="0"
                                Width="30"
                                Height="30"
@@ -379,8 +415,8 @@
                                Panel.ZIndex="2"
                                Command="{Binding CloseWallpaperDetailsCommand}"
                                Icon="{ui:SymbolIcon Dismiss24}"
-                               ToolTip="关闭详情" />
-                    <TextBlock Grid.Row="1"
+                               AutomationProperties.Name="关闭详情" ToolTip="关闭详情" />
+                    <TextBlock Grid.Row="1" ToolTip="{Binding SelectedWallpaper.AccessibleName}"
                                Margin="0,8,0,0"
                                Text="{Binding SelectedWallpaper.Title}"
                                FontSize="15"
@@ -394,6 +430,10 @@
                                Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                TextTrimming="CharacterEllipsis" />
                     <StackPanel Grid.Row="3" Margin="0,7,0,5">
+                        <Button HorizontalAlignment="Left" Padding="6,2" FontSize="12" Margin="0,0,0,6"
+                                Click="OnCopyDetails" ToolTip="复制标题、作者和工坊 ID">
+                            <TextBlock Text="{Binding SelectedWallpaper.PublishedFileId, StringFormat=复制信息 · {0}}" />
+                        </Button>
                         <TextBlock Text="{Binding SelectedWallpaper.TagsText}"
                                    FontSize="11"
                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}"
@@ -410,20 +450,46 @@
                     <ui:Button Grid.Row="4"
                                Margin="0,8,0,0"
                                Command="{Binding DownloadSelectedCommand}"
-                               Content="加入下载队列"
+                               Content="{Binding DownloadAction}" IsEnabled="{Binding CanRequestDownload}"
                                Icon="{ui:SymbolIcon ArrowDownload24}"
                                Appearance="Primary"
                                HorizontalAlignment="Stretch" />
-                    <ScrollViewer Grid.Row="5"
+                    <ScrollViewer x:Name="DescriptionScroll" Grid.Row="5"
                                   Margin="0,8,0,0"
-                                  MaxHeight="96"
+                                  VerticalAlignment="Stretch"
                                   VerticalScrollBarVisibility="Auto">
-                        <TextBlock Text="{Binding SelectedWallpaper.Description}"
-                                   FontSize="11"
+                        <TextBlock Text="{Binding SelectedWallpaper.Description}" Margin="0,0,14,0"
+                                   FontSize="13"
                                    TextWrapping="Wrap"
                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                     </ScrollViewer>
                 </Grid>
+            </Border>
+            <Border Grid.ColumnSpan="2" Panel.ZIndex="12" Background="{DynamicResource ApplicationBackgroundBrush}"
+                    Visibility="{Binding ShowCatalogNotice, Converter={StaticResource BooleanToVisibilityConverter}}">
+                <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="470">
+                    <TextBlock Text="{Binding CatalogMessage}" TextWrapping="Wrap" FontSize="16" TextAlignment="Center" />
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,16,0,0">
+                        <ui:Button Content="重试" Command="{Binding RetryCatalogCommand}" Margin="0,0,8,0"
+                                   Visibility="{Binding CatalogLoadFailed, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                        <ui:Button Content="清空关键词" Command="{Binding ClearSearchCommand}" />
+                        <ui:Button Content="调整筛选" Click="OnFilterButtonClick" Margin="8,0" />
+                        <ui:Button Content="继续查找" Command="{Binding NextPageCommand}" Appearance="Primary"
+                                   Visibility="{Binding CanNextPage, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+            <Border Grid.ColumnSpan="2" Panel.ZIndex="13" Background="{DynamicResource ApplicationBackgroundBrush}" Opacity="0.94"
+                    Visibility="{Binding IsCatalogBusy, Converter={StaticResource BooleanToVisibilityConverter}}">
+                <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                        <Border Style="{StaticResource WallpaperCardStyle}" Width="110" Height="64" />
+                        <Border Style="{StaticResource WallpaperCardStyle}" Width="110" Height="64" Margin="10,0" />
+                        <Border Style="{StaticResource WallpaperCardStyle}" Width="110" Height="64" />
+                    </StackPanel>
+                    <TextBlock Text="{Binding LoadingLabel}" TextAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="460" Margin="0,12" />
+                    <ProgressBar Height="4" IsIndeterminate="{Binding IsCatalogBusy}" />
+                </StackPanel>
             </Border>
         </Grid>
 

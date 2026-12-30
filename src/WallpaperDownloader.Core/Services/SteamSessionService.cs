@@ -118,7 +118,7 @@ public sealed class SteamSessionService : ISteamSessionService
                 ClientOSType = EOSType.Win11,
                 WebsiteID = "Client",
                 DeviceFriendlyName = WallpaperConstants.AppName
-            }).ConfigureAwait(false);
+            }).WaitAsync(TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
 
             using var qrRefreshCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var refreshTask = PublishQrChangesAsync(authSession, qrRefreshCancellation.Token);
@@ -277,7 +277,7 @@ public sealed class SteamSessionService : ISteamSessionService
     {
         var ticket = await _steamApps.GetAppOwnershipTicket(WallpaperConstants.AppId)
             .ToTask()
-            .WaitAsync(cancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(30), cancellationToken)
             .ConfigureAwait(false);
         return ticket.Result == EResult.OK && ticket.Ticket is { Length: > 0 };
     }

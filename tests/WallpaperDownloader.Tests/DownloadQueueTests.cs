@@ -6,6 +6,60 @@ namespace WallpaperDownloader.Tests;
 public sealed class DownloadQueueTests
 {
     [Fact]
+    public async Task Queue_WaitsForAuthorizationBeforeStartingRestoredWork()
+    {
+        using var temporary = new TempDirectory();
+        var path = Path.Combine(temporary.Path, "queue.json");
+        var downloader = new BlockingDownloadService { CompleteImmediately = true };
+        await using (var first = new DownloadQueueService(new FakeCatalogService(), downloader, path))
+        {
+            first.SetAuthorized(false);
+            await first.InitializeAsync();
+            await first.EnqueueAsync(CreateItem(), Path.Combine(temporary.Path, "downloads"));
+        }
+        await using var queue = new DownloadQueueService(new FakeCatalogService(), downloader, path);
+        queue.SetAuthorized(false);
+        await queue.InitializeAsync();
+        Assert.Equal(DownloadJobStatus.Queued, Assert.Single(queue.Jobs).Status);
+        Assert.Equal(0, downloader.InvocationCount);
+        queue.SetAuthorized(true);
+        await WaitUntilAsync(() => queue.Jobs.Single().Status == DownloadJobStatus.Completed);
+        Assert.Equal(1, downloader.InvocationCount);
+    }
+
+    [Fact]
+    public async Task Queue_BatchRetrySkipsDuplicatesPausedAndUnselectedJobs()
+    {
+        using var temporary = new TempDirectory();
+        var path = Path.Combine(temporary.Path, "queue.json");
+        DownloadJob Failed(ulong id) => new()
+        {
+            PublishedFileId = id, Status = DownloadJobStatus.Failed,
+            TargetDirectory = Path.Combine(temporary.Path, $"test--{id}"),
+            BytesDownloaded = 2, TotalBytes = 4, CompletedChunkIndices = [1]
+        };
+        var failed = Failed(123);
+        var paused = Failed(456);
+        paused.Status = DownloadJobStatus.Paused;
+        var other = Failed(789);
+        var store = new WallpaperDownloader.Core.Storage.AtomicJsonStore<List<DownloadJob>>(path, () => []);
+        await store.SaveAsync([failed, paused, other]);
+        var downloader = new BlockingDownloadService();
+        await using var queue = new DownloadQueueService(new FakeCatalogService(), downloader, path);
+        await queue.InitializeAsync();
+        queue.SetAuthorized(false);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => queue.RetryFailedAsync([failed.JobId]));
+        Assert.All(queue.Jobs, item => Assert.Equal(0, item.RetryCount));
+        queue.SetAuthorized(true);
+        Assert.Equal(1, await queue.RetryFailedAsync([failed.JobId, failed.JobId, paused.JobId]));
+        await WaitUntilAsync(() => downloader.InvocationCount == 1);
+        Assert.Contains(1, queue.Jobs.Single(x => x.JobId == failed.JobId).CompletedChunkIndices);
+        Assert.Equal(DownloadJobStatus.Paused, queue.Jobs.Single(x => x.JobId == paused.JobId).Status);
+        Assert.Equal(DownloadJobStatus.Failed, queue.Jobs.Single(x => x.JobId == other.JobId).Status);
+        downloader.Release.TrySetResult();
+    }
+
+    [Fact]
     public async Task Queue_PausesResumesAndPersistsCompletedJob()
     {
         using var temporary = new TempDirectory();
@@ -149,7 +203,9 @@ public sealed class DownloadQueueTests
         var persisted = await new WallpaperDownloader.Core.Storage.AtomicJsonStore<List<DownloadJob>>(
             queuePath,
             () => []).LoadAsync();
-        Assert.Equal(job.JobId, Assert.Single(persisted).JobId);
+        var persistedJob = Assert.Single(persisted);
+        Assert.Equal(job.JobId, persistedJob.JobId);
+        Assert.Equal(DownloadJobStatus.Completed, persistedJob.Status);
     }
 
     [Fact]
@@ -203,6 +259,77 @@ public sealed class DownloadQueueTests
         Assert.EndsWith($"--{ulong.MaxValue}", directoryName, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Queue_ConcurrentInitAndDuplicateEnqueueUseOneWriter()
+    {
+        using var temp = new TempDirectory();
+        var writer = new BlockingDownloadService();
+        await using var queue = new DownloadQueueService(new FakeCatalogService(), writer, Path.Combine(temp.Path, "q.json"));
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => queue.InitializeAsync()));
+        queue.SetChunkConcurrency(9);
+        var job = await queue.EnqueueAsync(CreateItem(), temp.Path);
+        await WaitUntilAsync(() => queue.Jobs.Single().Status == DownloadJobStatus.Downloading);
+        var again = await queue.EnqueueAsync(CreateItem(), temp.Path);
+        Assert.Equal(job.JobId, again.JobId);
+        Assert.Equal(DownloadJobStatus.Downloading, again.Status);
+        Assert.Equal(9, writer.ChunkCount);
+        Assert.Equal(1, writer.InvocationCount);
+        Assert.Single(queue.Jobs.Single().CompletedChunkIndices);
+        Assert.Empty(queue.GetJobSummaries().Single().CompletedChunkIndices);
+        writer.Release.TrySetResult();
+        await WaitUntilAsync(() => queue.Jobs.Single().Status == DownloadJobStatus.Completed);
+    }
+
+    [Fact]
+    public async Task Queue_ResumeBeforeCancellationCompletesIsNotLost()
+    {
+        using var temp = new TempDirectory();
+        var writer = new CancellationIgnoringDownloadService();
+        await using var queue = new DownloadQueueService(new FakeCatalogService(), writer, Path.Combine(temp.Path, "q.json"));
+        await queue.InitializeAsync();
+        var job = await queue.EnqueueAsync(CreateItem(), temp.Path);
+        await writer.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await queue.PauseAsync(job.JobId);
+        await queue.ResumeAsync(job.JobId);
+        writer.Release.TrySetResult();
+        await WaitUntilAsync(() => writer.InvocationCount == 2);
+        await WaitUntilAsync(() => queue.Jobs.Single().Status == DownloadJobStatus.Failed);
+        Assert.Equal(DownloadErrorType.Network, queue.Jobs.Single().ErrorType);
+    }
+
+    [Fact]
+    public async Task Queue_ShutdownLeavesActiveJobReadyForRestart()
+    {
+        using var temp = new TempDirectory();
+        var store = Path.Combine(temp.Path, "q.json");
+        var writer = new BlockingDownloadService();
+        await using (var queue = new DownloadQueueService(new FakeCatalogService(), writer, store))
+        {
+            await queue.InitializeAsync();
+            await queue.EnqueueAsync(CreateItem(), temp.Path);
+            await WaitUntilAsync(() => writer.InvocationCount == 1);
+        }
+
+        var jobs = await new WallpaperDownloader.Core.Storage.AtomicJsonStore<List<DownloadJob>>(store, () => []).LoadAsync();
+        Assert.Equal(DownloadJobStatus.Queued, Assert.Single(jobs).Status);
+    }
+
+    [Fact]
+    public async Task Queue_UpdatesSelectedFolderAfterHistoryWasClearedAndTitleChanged()
+    {
+        using var temp = new TempDirectory();
+        var existing = Directory.CreateDirectory(Path.Combine(temp.Path, "old title--123")).FullName;
+        var project = new LocalWallpaperProject(123, existing, "old title", "scene", null, null, 13, DateTimeOffset.UtcNow);
+        await using var queue = new DownloadQueueService(new FakeCatalogService(), new BlockingDownloadService(),
+            Path.Combine(temp.Path, "q.json"));
+        await queue.InitializeAsync();
+        var job = await queue.EnqueueUpdateAsync(CreateItem(), temp.Path, project);
+        Assert.Equal(existing, job.TargetDirectory);
+        Assert.Equal(13UL, job.ManifestId);
+        await Assert.ThrowsAsync<InvalidDataException>(async () =>
+            await queue.EnqueueUpdateAsync(CreateItem() with { PublishedFileId = 999 }, temp.Path, project));
+    }
+
     private static WallpaperItem CreateItem() => new()
     {
         PublishedFileId = 123,
@@ -249,6 +376,7 @@ public sealed class DownloadQueueTests
         private int _removeStagingCount;
 
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int ChunkCount { get; private set; }
         public bool CompleteImmediately { get; init; }
         public bool FailOnce { get; init; }
         public bool FailStagingRemoval { get; init; }
@@ -264,7 +392,12 @@ public sealed class DownloadQueueTests
             CancellationToken cancellationToken = default)
         {
             var invocation = Interlocked.Increment(ref _invocationCount);
-            job.Status = DownloadJobStatus.Downloading;
+            ChunkCount = concurrentChunks;
+            lock (job)
+            {
+                job.CompletedChunkIndices.Add(0);
+                job.Status = DownloadJobStatus.Downloading;
+            }
             job.TotalBytes = 4;
             if (checkpoint is not null)
             {
@@ -307,6 +440,7 @@ public sealed class DownloadQueueTests
     private sealed class CancellationIgnoringDownloadService : IWorkshopDownloadService
     {
         private int _removeStagingCount;
+        public int InvocationCount;
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int RemoveStagingCount => Volatile.Read(ref _removeStagingCount);
@@ -319,6 +453,7 @@ public sealed class DownloadQueueTests
             Func<DownloadJob, CancellationToken, Task>? checkpoint = null,
             CancellationToken cancellationToken = default)
         {
+            Interlocked.Increment(ref InvocationCount);
             Started.TrySetResult();
             await Release.Task;
             throw new OperationCanceledException(cancellationToken);

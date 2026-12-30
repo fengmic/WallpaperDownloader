@@ -1,4 +1,5 @@
 using WallpaperDownloader.Core.Models;
+using WallpaperDownloader.Core.Security;
 using WallpaperDownloader.Core.Storage;
 
 namespace WallpaperDownloader.Core.Services;
@@ -8,7 +9,28 @@ public sealed class DownloadQueueService : IDownloadQueueService
     private readonly IWorkshopCatalogService _catalogService;
     private readonly IWorkshopDownloadService _downloadService;
     private readonly AtomicJsonStore<List<DownloadJob>> _store;
-    private readonly int _concurrentChunks;
+    private bool _authorized = true;
+    private int _concurrentChunks;
+
+    // A login in progress must not turn every restored job into a permanent failure.
+    public void SetAuthorized(bool authorized)
+    {
+        lock (_sync)
+        {
+            _authorized = authorized;
+        }
+
+        if (authorized)
+        {
+            SignalWorker();
+        }
+    }
+    private readonly HashSet<Guid> _removing = [];
+    private readonly SemaphoreSlim _initializeGate = new(1, 1);
+    private DownloadJobStatus? _requestedStatus;
+
+    public void SetChunkConcurrency(int concurrency) =>
+        Volatile.Write(ref _concurrentChunks, Math.Clamp(concurrency, 1, 16));
     private readonly IQueueCheckpointPolicy _checkpointPolicy = new QueueCheckpointPolicy();
     private readonly object _sync = new();
     private readonly SemaphoreSlim _signal = new(0, 1);
@@ -48,9 +70,31 @@ public sealed class DownloadQueueService : IDownloadQueueService
         }
     }
 
+    public IReadOnlyList<DownloadJob> GetJobSummaries()
+    {
+        lock (_sync)
+        {
+            return _jobs.Select(job => CloneJob(job, includeChunks: false)).ToArray();
+        }
+    }
+
     public event EventHandler? JobsChanged;
+    public event EventHandler<string>? PersistenceFailed;
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
+    {
+        await _initializeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await InitializeCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _initializeGate.Release();
+        }
+    }
+
+    private async Task InitializeCoreAsync(CancellationToken cancellationToken)
     {
         if (_initialized)
         {
@@ -60,7 +104,11 @@ public sealed class DownloadQueueService : IDownloadQueueService
         var loaded = await _store.LoadAsync(cancellationToken).ConfigureAwait(false);
         lock (_sync)
         {
-            _jobs = loaded;
+            _jobs = loaded.Where(job => job is not null && job.PublishedFileId != 0 &&
+                    Path.IsPathFullyQualified(job.TargetDirectory ?? "") &&
+                    WorkshopDirectoryName.TryParsePublishedFileId(Path.GetFileName(job.TargetDirectory), out var id) &&
+                    id == job.PublishedFileId)
+                .DistinctBy(job => job.JobId).ToList();
             foreach (var job in _jobs.Where(job => job.Status is
                          DownloadJobStatus.Resolving or
                          DownloadJobStatus.Downloading or
@@ -69,31 +117,70 @@ public sealed class DownloadQueueService : IDownloadQueueService
                 job.Status = DownloadJobStatus.Queued;
                 job.ErrorMessage = "应用上次在下载中退出，已准备继续。";
             }
+        }
 
+        await PersistAsync(cancellationToken).ConfigureAwait(false);
+        lock (_sync)
+        {
             _initialized = true;
             _worker = Task.Run(() => WorkerLoopAsync(_lifetime.Token));
         }
 
-        await PersistAsync(cancellationToken).ConfigureAwait(false);
         SignalWorker();
         RaiseJobsChanged();
     }
 
-    public async Task<DownloadJob> EnqueueAsync(
+    public Task<DownloadJob> EnqueueAsync(
+        WallpaperItem item, string downloadRoot, CancellationToken cancellationToken = default) =>
+        EnqueueCoreAsync(item, downloadRoot, null, cancellationToken);
+
+    public Task<DownloadJob> EnqueueUpdateAsync(
+        WallpaperItem item, string downloadRoot, LocalWallpaperProject project,
+        CancellationToken cancellationToken = default)
+    {
+        var directory = ProjectDirectoryGuard.ResolveDirectChild(downloadRoot, project.Directory);
+        if (!WorkshopDirectoryName.TryParsePublishedFileId(Path.GetFileName(directory), out var id) ||
+            id != project.PublishedFileId || id != item.PublishedFileId)
+        {
+            throw new InvalidDataException("本地目录与工坊项目 ID 不匹配。");
+        }
+
+        return EnqueueCoreAsync(item, downloadRoot, project with { Directory = directory }, cancellationToken);
+    }
+
+    private async Task<DownloadJob> EnqueueCoreAsync(
         WallpaperItem item,
         string downloadRoot,
-        CancellationToken cancellationToken = default)
+        LocalWallpaperProject? project,
+        CancellationToken cancellationToken)
     {
         EnsureInitialized();
         ArgumentNullException.ThrowIfNull(item);
         ArgumentException.ThrowIfNullOrWhiteSpace(downloadRoot);
-        var targetDirectory = Path.Combine(
-            downloadRoot,
+        cancellationToken.ThrowIfCancellationRequested();
+        var targetDirectory = project?.Directory ?? Path.Combine(
+            Path.GetFullPath(downloadRoot),
             WorkshopDirectoryName.Create(item.Title, item.PublishedFileId));
         DownloadJob job;
         lock (_sync)
         {
             var existingJob = _jobs.FirstOrDefault(existing => existing.PublishedFileId == item.PublishedFileId);
+            if (existingJob is not null)
+            {
+                EnsureNotRemoving(existingJob.JobId);
+                if (project is not null && existingJob.Status != DownloadJobStatus.Completed &&
+                    !string.Equals(existingJob.TargetDirectory, targetDirectory, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("此项目在另一目录已有任务，请先处理该任务。");
+                }
+                if ((_activeJobId == existingJob.JobId && _activeJobCancellation is not null) ||
+                    existingJob.Status is DownloadJobStatus.Queued or
+                    DownloadJobStatus.Resolving or DownloadJobStatus.Downloading or DownloadJobStatus.Verifying)
+                {
+                    return CloneJob(existingJob);
+                }
+            }
+
             job = existingJob ?? new DownloadJob
             {
                 PublishedFileId = item.PublishedFileId,
@@ -103,9 +190,22 @@ public sealed class DownloadQueueService : IDownloadQueueService
             {
                 _jobs.Add(job);
             }
-            else if (!HasExistingDownloadState(job))
+            else if (!HasExistingDownloadState(job) ||
+                     (project is not null && !string.Equals(job.TargetDirectory, targetDirectory, StringComparison.OrdinalIgnoreCase)) ||
+                     (job.Status == DownloadJobStatus.Completed &&
+                     !string.Equals(Path.GetDirectoryName(job.TargetDirectory), Path.GetDirectoryName(targetDirectory),
+                         StringComparison.OrdinalIgnoreCase)))
             {
                 job.TargetDirectory = targetDirectory;
+                job.ManifestId = 0;
+                job.BytesDownloaded = job.TotalBytes = 0;
+                job.CompletedChunkIndices.Clear();
+                job.CompletedChunks.Clear();
+            }
+
+            if (project is not null && job.ManifestId == 0)
+            {
+                job.ManifestId = project.ManifestId;
             }
 
             job.Title = item.Title;
@@ -116,7 +216,25 @@ public sealed class DownloadQueueService : IDownloadQueueService
             job.UpdatedAt = DateTimeOffset.UtcNow;
         }
 
-        await PersistAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await PersistAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            lock (_sync)
+            {
+                if (job.Status == DownloadJobStatus.Queued)
+                {
+                    job.Status = DownloadJobStatus.Paused;
+                    job.ErrorMessage = "队列保存失败，任务已暂停。";
+                }
+            }
+
+            RaiseJobsChanged();
+            throw;
+        }
+
         SignalWorker();
         RaiseJobsChanged();
         return CloneJob(job);
@@ -128,6 +246,7 @@ public sealed class DownloadQueueService : IDownloadQueueService
         lock (_sync)
         {
             var job = FindJob(jobId);
+            EnsureNotRemoving(jobId);
             if (job.Status is DownloadJobStatus.Completed or DownloadJobStatus.Failed)
             {
                 return;
@@ -137,6 +256,7 @@ public sealed class DownloadQueueService : IDownloadQueueService
             job.UpdatedAt = DateTimeOffset.UtcNow;
             if (_activeJobId == jobId)
             {
+                _requestedStatus = DownloadJobStatus.Paused;
                 _activeJobCancellation?.Cancel();
             }
         }
@@ -151,9 +271,15 @@ public sealed class DownloadQueueService : IDownloadQueueService
         lock (_sync)
         {
             var job = FindJob(jobId);
-            if (job.Status != DownloadJobStatus.Paused)
+            EnsureNotRemoving(jobId);
+            if (job.Status != DownloadJobStatus.Paused && !(_activeJobId == jobId && _requestedStatus == DownloadJobStatus.Paused))
             {
                 return;
+            }
+
+            if (_activeJobId == jobId)
+            {
+                _requestedStatus = DownloadJobStatus.Queued;
             }
 
             job.Status = DownloadJobStatus.Queued;
@@ -172,6 +298,7 @@ public sealed class DownloadQueueService : IDownloadQueueService
         lock (_sync)
         {
             var job = FindJob(jobId);
+            EnsureNotRemoving(jobId);
             if (job.Status != DownloadJobStatus.Failed)
             {
                 return;
@@ -189,6 +316,46 @@ public sealed class DownloadQueueService : IDownloadQueueService
         RaiseJobsChanged();
     }
 
+    public async Task<int> RetryFailedAsync(IEnumerable<Guid> ids, CancellationToken cancellationToken = default)
+    {
+        EnsureInitialized();
+        var selected = ids.ToHashSet();
+        int count = 0;
+        lock (_sync)
+        {
+            if (!_authorized)
+            {
+                throw new InvalidOperationException("请先恢复 Steam 连接并确认许可。");
+            }
+
+            foreach (var job in _jobs.Where(job => selected.Contains(job.JobId) &&
+                         job.Status == DownloadJobStatus.Failed && !_removing.Contains(job.JobId)))
+            {
+                job.Status = DownloadJobStatus.Queued;
+                job.ErrorType = DownloadErrorType.None;
+                job.ErrorMessage = "";
+                job.RetryCount++;
+                job.UpdatedAt = DateTimeOffset.UtcNow;
+                count++;
+            }
+        }
+
+        if (count > 0)
+        {
+            try
+            {
+                await PersistAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                SignalWorker();
+                RaiseJobsChanged();
+            }
+        }
+
+        return count;
+    }
+
     public async Task CancelAsync(Guid jobId, CancellationToken cancellationToken = default)
     {
         EnsureInitialized();
@@ -197,26 +364,52 @@ public sealed class DownloadQueueService : IDownloadQueueService
         lock (_sync)
         {
             job = FindJob(jobId);
+            EnsureNotRemoving(jobId);
+            cancellationToken.ThrowIfCancellationRequested();
+            _removing.Add(jobId);
             if (_activeJobId == jobId)
             {
+                _requestedStatus = DownloadJobStatus.Paused;
                 _activeJobCancellation?.Cancel();
                 activeCompletion = _activeJobCompletion?.Task;
             }
+            if (job.Status == DownloadJobStatus.Queued)
+            {
+                job.Status = DownloadJobStatus.Paused;
+            }
         }
 
-        if (activeCompletion is not null)
+        try
         {
-            await activeCompletion.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
+            if (activeCompletion is not null)
+            {
+                await activeCompletion.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
 
-        await _downloadService.RemoveStagingAsync(job, cancellationToken).ConfigureAwait(false);
-        lock (_sync)
+            await _downloadService.RemoveStagingAsync(job, cancellationToken).ConfigureAwait(false);
+            lock (_sync)
+            {
+                _jobs.Remove(job);
+            }
+        }
+        finally
         {
-            _jobs.Remove(job);
+            lock (_sync)
+            {
+                _removing.Remove(jobId);
+            }
+            RaiseJobsChanged();
         }
 
-        await PersistAsync(cancellationToken).ConfigureAwait(false);
-        RaiseJobsChanged();
+        await PersistAsync(CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private void EnsureNotRemoving(Guid jobId)
+    {
+        if (_removing.Contains(jobId))
+        {
+            throw new InvalidOperationException("正在移除该任务，请稍后重试。");
+        }
     }
 
     public async Task ClearCompletedAsync(CancellationToken cancellationToken = default)
@@ -234,7 +427,6 @@ public sealed class DownloadQueueService : IDownloadQueueService
     public async ValueTask DisposeAsync()
     {
         _lifetime.Cancel();
-        _activeJobCancellation?.Cancel();
         SignalWorker();
         var workerStopped = true;
         if (_worker is not null)
@@ -286,12 +478,20 @@ public sealed class DownloadQueueService : IDownloadQueueService
         while (!cancellationToken.IsCancellationRequested)
         {
             DownloadJob? job;
+            using var jobCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             lock (_sync)
             {
-                job = _jobs
-                    .Where(candidate => candidate.Status == DownloadJobStatus.Queued)
-                    .OrderBy(candidate => candidate.CreatedAt)
-                    .FirstOrDefault();
+                job = !_authorized ? null : _jobs.Where(candidate => candidate.Status == DownloadJobStatus.Queued &&
+                        !_removing.Contains(candidate.JobId))
+                    .MinBy(candidate => candidate.CreatedAt);
+                if (job is not null)
+                {
+                    job.Status = DownloadJobStatus.Resolving;
+                    _activeJobId = job.JobId;
+                    _activeJobCancellation = jobCancellation;
+                    _activeJobCompletion = new TaskCompletionSource<bool>(
+                        TaskCreationOptions.RunContinuationsAsynchronously);
+                }
             }
 
             if (job is null)
@@ -300,21 +500,13 @@ public sealed class DownloadQueueService : IDownloadQueueService
                 continue;
             }
 
-            using var jobCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            lock (_sync)
-            {
-                _activeJobId = job.JobId;
-                _activeJobCancellation = jobCancellation;
-                _activeJobCompletion = new TaskCompletionSource<bool>(
-                    TaskCreationOptions.RunContinuationsAsynchronously);
-            }
-
             _checkpointPolicy.Reset();
             _lastCheckpointStatus = null;
             _lastCheckpointManifestId = 0;
 
             try
             {
+                RaiseJobsChanged();
                 var details = await _catalogService.GetDetailsAsync([job.PublishedFileId], jobCancellation.Token)
                     .ConfigureAwait(false);
                 var item = details.SingleOrDefault()
@@ -327,25 +519,35 @@ public sealed class DownloadQueueService : IDownloadQueueService
                 await _downloadService.DownloadAsync(
                         job,
                         item,
-                        _concurrentChunks,
+                        Volatile.Read(ref _concurrentChunks),
                         new InlineProgress<DownloadProgress>(_ => NotifyProgressChanged()),
                         CheckpointAsync,
                         jobCancellation.Token)
                     .ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (jobCancellation.IsCancellationRequested)
             {
-                lock (_sync)
-                {
-                    if (_jobs.Contains(job) && job.Status != DownloadJobStatus.Paused)
-                    {
-                        job.Status = DownloadJobStatus.Paused;
-                    }
-                }
+                // The final status is chosen under the queue lock after the writer stops.
+            }
+            catch (OperationCanceledException)
+            {
+                SetFailed(job, DownloadErrorType.Network, "下载请求超时，请重试。");
             }
             catch (DownloadException exception)
             {
-                SetFailed(job, exception.ErrorType, exception.Message);
+                lock (_sync)
+                {
+                    if (!_authorized && exception.ErrorType == DownloadErrorType.SessionExpired)
+                    {
+                        job.Status = DownloadJobStatus.Queued;
+                        job.ErrorMessage = "";
+                        job.ErrorType = DownloadErrorType.None;
+                    }
+                    else
+                    {
+                        SetFailed(job, exception.ErrorType, exception.Message);
+                    }
+                }
             }
             catch (WorkshopCatalogException exception)
             {
@@ -357,18 +559,40 @@ public sealed class DownloadQueueService : IDownloadQueueService
             }
             finally
             {
-                TaskCompletionSource<bool>? completion;
                 lock (_sync)
                 {
-                    _activeJobId = null;
+                    if (jobCancellation.IsCancellationRequested && job.Status != DownloadJobStatus.Completed)
+                    {
+                        job.Status = _requestedStatus ?? DownloadJobStatus.Queued;
+                        job.ErrorType = DownloadErrorType.None;
+                        job.ErrorMessage = "";
+                    }
+
+                    // Keep the job registered until the final disk write completes.
+                    // A concurrent removal must also wait for the writer's final snapshot.
                     _activeJobCancellation = null;
-                    completion = _activeJobCompletion;
-                    _activeJobCompletion = null;
                 }
 
-                await PersistAsync(CancellationToken.None).ConfigureAwait(false);
-                completion?.TrySetResult(true);
-                RaiseJobsChanged();
+                try
+                {
+                    await PersistAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    PersistenceFailed?.Invoke(this, exception.Message);
+                }
+                finally
+                {
+                    lock (_sync)
+                    {
+                        _requestedStatus = null;
+                        _activeJobId = null;
+                        _activeJobCompletion?.TrySetResult(true);
+                        _activeJobCompletion = null;
+                    }
+
+                    RaiseJobsChanged();
+                }
             }
         }
     }
@@ -393,7 +617,11 @@ public sealed class DownloadQueueService : IDownloadQueueService
             return;
         }
 
-        await PersistAsync(cancellationToken).ConfigureAwait(false);
+        if (job.Status != DownloadJobStatus.Completed)
+        {
+            // Completion is saved in the worker's finally block, after the file commit.
+            await PersistAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private void NotifyProgressChanged()
@@ -445,9 +673,12 @@ public sealed class DownloadQueueService : IDownloadQueueService
 
     private void SignalWorker()
     {
-        if (_signal.CurrentCount == 0)
+        lock (_sync)
         {
-            _signal.Release();
+            if (_signal.CurrentCount == 0)
+            {
+                _signal.Release();
+            }
         }
     }
 
@@ -489,7 +720,9 @@ public sealed class DownloadQueueService : IDownloadQueueService
             job.PublishedFileId.ToString()));
     }
 
-    private static DownloadJob CloneJob(DownloadJob job)
+    private static DownloadJob CloneJob(DownloadJob job) => CloneJob(job, includeChunks: true);
+
+    private static DownloadJob CloneJob(DownloadJob job, bool includeChunks)
     {
         lock (job)
         {
@@ -502,8 +735,10 @@ public sealed class DownloadQueueService : IDownloadQueueService
                 HContentFile = job.HContentFile,
                 ManifestId = job.ManifestId,
                 Status = job.Status,
-                CompletedChunks = new HashSet<string>(job.CompletedChunks, StringComparer.OrdinalIgnoreCase),
-                CompletedChunkIndices = new HashSet<int>(job.CompletedChunkIndices),
+                CompletedChunks = includeChunks
+                    ? new HashSet<string>(job.CompletedChunks, StringComparer.OrdinalIgnoreCase)
+                    : new(StringComparer.OrdinalIgnoreCase),
+                CompletedChunkIndices = includeChunks ? new HashSet<int>(job.CompletedChunkIndices) : [],
                 BytesDownloaded = job.BytesDownloaded,
                 TotalBytes = job.TotalBytes,
                 ErrorType = job.ErrorType,

@@ -8,6 +8,8 @@ namespace WallpaperDownloader.App.ViewModels;
 
 public partial class ShellViewModel : ObservableObject, IDisposable
 {
+    private bool _disposed;
+    private readonly CancellationTokenSource _lifetime = new();
     private readonly AppServices _services;
     private readonly SemaphoreSlim _previewDecodeSlots = new(2, 2);
     private readonly DownloadQueueSummaryCalculator _queueSummaryCalculator = new();
@@ -16,6 +18,7 @@ public partial class ShellViewModel : ObservableObject, IDisposable
     private int _currentPage = 1;
     private int? _totalPages;
     private int _libraryPageNumber = 1;
+    private int _libraryPageSize;
     private IReadOnlyList<LocalProjectViewModel> _allLibraryProjects = [];
     private IReadOnlySet<ulong> _updates = new HashSet<ulong>();
     private FilterOption<WorkshopSort> _appliedSort = null!;
@@ -29,12 +32,15 @@ public partial class ShellViewModel : ObservableObject, IDisposable
     public ShellViewModel(AppServices services)
     {
         _services = services;
-        DownloadRoot = services.Settings.DownloadRoot;
+        DownloadRoot = services.Settings.DownloadRoot ?? "";
+        SelectedChunkCount = Math.Clamp(services.Settings.ConcurrentChunks, 1, 16);
+        SelectedCacheSize = (int)Math.Clamp(services.Settings.ThumbnailCacheLimitBytes / (1024 * 1024), 16, 4096);
         IsExactSearch = services.Settings.ExactSearch;
         SelectedTheme = ThemeOptions.FirstOrDefault(option => option.Value == services.Settings.Theme) ?? ThemeOptions[0];
         SelectedAgeRating = AgeOptions.FirstOrDefault(option => option.Value == services.Settings.AgeRating) ?? AgeOptions[0];
         SelectedLibraryPageSize = LibraryPageSizeOptions.FirstOrDefault(
             option => option.Value == services.Settings.LibraryPageSize) ?? LibraryPageSizeOptions[1];
+        _libraryPageSize = SelectedLibraryPageSize.Value;
         SelectedSort = SortOptions.FirstOrDefault(option => option.Value == services.Settings.BrowseSort) ?? SortOptions[0];
         SelectedTime = TimeOptions.FirstOrDefault(option => option.Value == services.Settings.BrowseTimeRange) ?? TimeOptions[1];
         RestoreSelections(TypeFilterOptions, services.Settings.BrowseTypes);
@@ -50,21 +56,24 @@ public partial class ShellViewModel : ObservableObject, IDisposable
             AgeFilterOptions,
             services.Settings.BrowseAgeRatings ?? [SelectedAgeRating.Value]);
         CommitFilterDraft();
-        foreach (var option in TypeFilterOptions.Cast<ObservableObject>()
-                     .Concat(ResolutionFilterOptions)
-                     .Concat(GenreFilterOptions)
-                     .Concat(AgeFilterOptions))
-        {
-            option.PropertyChanged += (_, _) => UpdateActiveFilterCount();
-        }
 
         _services.SessionService.SessionChanged += OnSessionChanged;
         _services.QueueService.JobsChanged += OnJobsChanged;
+        _services.QueueService.PersistenceFailed += OnPersistenceFailed;
     }
 
     public ObservableCollection<WallpaperCardViewModel> Wallpapers { get; } = [];
     public ObservableCollection<DownloadJobViewModel> DownloadJobs { get; } = [];
     public ObservableCollection<LocalProjectViewModel> Library { get; } = [];
+
+    public int[] ChunkOptions { get; } = Enumerable.Range(1, 16).ToArray();
+    public int[] CacheOptions => new[] { 64, 128, 256, 512, 1024, 2048, 4096, SelectedCacheSize }.Distinct().Order().ToArray();
+
+    [ObservableProperty]
+    private int _selectedChunkCount;
+
+    [ObservableProperty]
+    private int _selectedCacheSize;
 
     public IReadOnlyList<FilterOption<WorkshopSort>> SortOptions { get; } =
     [
@@ -102,13 +111,13 @@ public partial class ShellViewModel : ObservableObject, IDisposable
 
     public IReadOnlyList<SelectableFilterOption<string>> GenreFilterOptions { get; } =
     [
-        new("Anime", "Anime"),
-        new("Cyberpunk", "Cyberpunk"),
-        new("Nature", "Nature"),
-        new("Relaxing", "Relaxing"),
-        new("Sci-Fi", "Sci-Fi"),
-        new("Abstract", "Abstract"),
-        new("Game", "Game")
+        new(WallpaperCardViewModel.TranslateTag("Anime"), "Anime"),
+        new(WallpaperCardViewModel.TranslateTag("Cyberpunk"), "Cyberpunk"),
+        new(WallpaperCardViewModel.TranslateTag("Nature"), "Nature"),
+        new(WallpaperCardViewModel.TranslateTag("Relaxing"), "Relaxing"),
+        new(WallpaperCardViewModel.TranslateTag("Sci-Fi"), "Sci-Fi"),
+        new(WallpaperCardViewModel.TranslateTag("Abstract"), "Abstract"),
+        new(WallpaperCardViewModel.TranslateTag("Game"), "Game")
     ];
 
     public IReadOnlyList<FilterOption<AgeRating>> AgeOptions { get; } =
@@ -268,7 +277,7 @@ public partial class ShellViewModel : ObservableObject, IDisposable
     public bool HasSelectedWallpaper => SelectedWallpaper is not null;
     public bool HasSelectedProject => SelectedProject is not null;
     public bool IsSignedOut => !IsSignedIn && !IsSessionBusy;
-    public bool IsLibraryEmpty => _allLibraryProjects.Count == 0;
+    public bool IsLibraryEmpty => _visibleProjects.Count == 0;
     public bool IsDownloadQueueEmpty => DownloadJobs.Count == 0;
     public bool HasActiveFilters => ActiveFilterCount > 0;
 
@@ -281,17 +290,25 @@ public partial class ShellViewModel : ObservableObject, IDisposable
     {
         try
         {
-            await _services.SessionService.TryRestoreSessionAsync();
+            await _services.SessionService.TryRestoreSessionAsync(_lifetime.Token);
         }
         catch (Exception exception)
         {
             StatusMessage = exception.Message;
         }
 
+        if (_disposed)
+        {
+            return;
+        }
+
         UpdateSession(_services.SessionService.Snapshot);
         await _services.QueueService.InitializeAsync();
-        RefreshDownloads();
-        await Task.WhenAll(SearchAsync(), RefreshLibraryAsync());
+        if (!_disposed)
+        {
+            RefreshDownloads();
+            await Task.WhenAll(SearchAsync(), RefreshLibraryAsync());
+        }
     }
 
     private void RequestNotification(string title, string message, AppNotificationKind kind) =>
@@ -315,6 +332,9 @@ public partial class ShellViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
+        _lifetime.Cancel();
+        _services.QueueService.PersistenceFailed -= OnPersistenceFailed;
         _services.SessionService.SessionChanged -= OnSessionChanged;
         _services.QueueService.JobsChanged -= OnJobsChanged;
         _searchCoordinator.Dispose();

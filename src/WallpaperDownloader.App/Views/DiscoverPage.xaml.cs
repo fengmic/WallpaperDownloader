@@ -9,9 +9,11 @@ namespace WallpaperDownloader.App.Views;
 
 public partial class DiscoverPage : Page
 {
-    private ScrollViewer? _outerScrollViewer;
+    private readonly PageViewport _viewport = new();
     private Window? _hostWindow;
-    private ScrollBarVisibility _previousOuterScrollMode;
+    private bool _restoreCardFocus;
+    private bool _descriptionExpanded;
+    private ShellViewModel Model => (ShellViewModel)DataContext;
     private bool _isFilterComboBoxInteractionActive;
 
     public DiscoverPage()
@@ -22,13 +24,8 @@ public partial class DiscoverPage : Page
 
     private void OnDiscoverPageLoaded(object sender, RoutedEventArgs e)
     {
-        _outerScrollViewer = FindAncestor<ScrollViewer>(this);
-        if (_outerScrollViewer is not null)
-        {
-            _previousOuterScrollMode = _outerScrollViewer.VerticalScrollBarVisibility;
-            _outerScrollViewer.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
-        }
-
+        _viewport.Attach(this);
+        Model.PropertyChanged += OnModelChanged;
         _hostWindow = Window.GetWindow(this);
         if (_hostWindow is not null)
         {
@@ -52,12 +49,8 @@ public partial class DiscoverPage : Page
             _hostWindow = null;
         }
 
-        if (_outerScrollViewer is not null)
-        {
-            _outerScrollViewer.VerticalScrollBarVisibility = _previousOuterScrollMode;
-            _outerScrollViewer = null;
-        }
-
+        _viewport.Detach();
+        Model.PropertyChanged -= OnModelChanged;
         _isFilterComboBoxInteractionActive = false;
     }
 
@@ -71,8 +64,51 @@ public partial class DiscoverPage : Page
         FilterPopup.IsOpen = !FilterPopup.IsOpen;
     }
 
-    private void OnApplyFiltersClick(object sender, RoutedEventArgs e) =>
+    private void OnApplyFiltersClick(object sender, RoutedEventArgs e)
+    {
+        if (!Model.ApplyFiltersCommand.CanExecute(null)) return;
+        Model.ApplyFiltersCommand.Execute(null);
         FilterPopup.IsOpen = false;
+    }
+
+    private void OnFilterClosed(object? sender, EventArgs e) => Model.BeginFilterEdit();
+
+    private void OnModelChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(ShellViewModel.SelectedWallpaper))
+        {
+            SetDescriptionExpanded(false);
+            DescriptionScroll.ScrollToTop();
+        }
+        if (e.PropertyName == nameof(ShellViewModel.HasSelectedWallpaper))
+            UpdateDetailsLayout(ActualWidth);
+    }
+
+    private void OnExpandDescription(object sender, RoutedEventArgs e) =>
+        SetDescriptionExpanded(!_descriptionExpanded);
+
+    private void SetDescriptionExpanded(bool expanded)
+    {
+        _descriptionExpanded = expanded;
+        PreviewRow.Height = new GridLength(expanded ? 38 : 98);
+        DetailsPreview.Visibility = expanded ? Visibility.Collapsed : Visibility.Visible;
+        ExpandDescription.Content = expanded ? "收起描述" : "展开描述";
+        UpdateDetailsLayout(ActualWidth);
+    }
+
+    private void OnCopyDetails(object sender, RoutedEventArgs e)
+    {
+        if (Model.SelectedWallpaper is not { } card) return;
+        try
+        {
+            Clipboard.SetText($"{card.Title} — {card.Author}\n{card.PublishedFileId}");
+            Model.CatalogMessage = "已复制标题、作者和工坊 ID。";
+        }
+        catch (System.Runtime.InteropServices.COMException)
+        {
+            Model.CatalogMessage = "剪贴板忙，请稍后再试。";
+        }
+    }
 
     private void OnHostWindowPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
@@ -95,11 +131,39 @@ public partial class DiscoverPage : Page
 
     private void OnHostWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (FilterPopup.IsOpen && e.Key == Key.Escape)
+        if (e.Key != Key.Escape || IsFilterComboBoxInteractionActive()) return;
+        if (FilterPopup.IsOpen)
         {
             FilterPopup.IsOpen = false;
             e.Handled = true;
         }
+        else if (_descriptionExpanded)
+        {
+            SetDescriptionExpanded(false);
+            e.Handled = true;
+        }
+        else if (Model.SelectedWallpaper is { } card)
+        {
+            e.Handled = true;
+            Model.CloseWallpaperDetailsCommand.Execute(null);
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+            {
+                if (!IsLoaded || !Model.Wallpapers.Contains(card) || Model.HasSelectedWallpaper) return;
+                WallpaperList.ScrollIntoView(card);
+                WallpaperList.UpdateLayout();
+                if (WallpaperList.ItemContainerGenerator.ContainerFromItem(card) is ListBoxItem item)
+                {
+                    _restoreCardFocus = true;
+                    try { item.Focus(); }
+                    finally { _restoreCardFocus = false; }
+                }
+            });
+        }
+    }
+
+    private void OnCardFocus(object sender, SelectionChangedEventArgs e)
+    {
+        if (_restoreCardFocus) WallpaperList.SelectedItem = null;
     }
 
     private void OnHostWindowDeactivated(object? sender, EventArgs e)
@@ -125,41 +189,15 @@ public partial class DiscoverPage : Page
         SortFilterComboBox.IsDropDownOpen ||
         TimeFilterComboBox.IsDropDownOpen;
 
-    private void OnDiscoverPageSizeChanged(object sender, SizeChangedEventArgs e) =>
-        UpdateDetailsLayout(e.NewSize.Width);
+    private void OnDiscoverPageSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (DataContext is ShellViewModel) UpdateDetailsLayout(e.NewSize.Width);
+    }
 
     private void UpdateDetailsLayout(double width)
     {
-        var compact = width < 900;
-        if (compact)
-        {
-            DetailsColumn.Width = new GridLength(0);
-            Grid.SetColumn(DetailsPanel, 0);
-            Grid.SetColumnSpan(DetailsPanel, 2);
-            DetailsPanel.HorizontalAlignment = HorizontalAlignment.Right;
-            Panel.SetZIndex(DetailsPanel, 10);
-        }
-        else
-        {
-            DetailsColumn.Width = new GridLength(220);
-            Grid.SetColumn(DetailsPanel, 1);
-            Grid.SetColumnSpan(DetailsPanel, 1);
-            DetailsPanel.HorizontalAlignment = HorizontalAlignment.Stretch;
-            Panel.SetZIndex(DetailsPanel, 0);
-        }
-    }
-
-    private static T? FindAncestor<T>(DependencyObject source) where T : DependencyObject
-    {
-        for (var current = source; current is not null; current = VisualTreeHelper.GetParent(current))
-        {
-            if (current is T match)
-            {
-                return match;
-            }
-        }
-
-        return null;
+        var desired = _descriptionExpanded ? Math.Clamp(width * .55, 320, 680) : Math.Clamp(width * .27, 224, 340);
+        DetailsColumn.Width = new GridLength(Model.HasSelectedWallpaper ? desired : 0);
     }
 
     private static bool IsDescendantOf(DependencyObject source, DependencyObject ancestor)

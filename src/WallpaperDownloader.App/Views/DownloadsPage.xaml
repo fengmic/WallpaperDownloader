@@ -2,33 +2,49 @@
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
-      Background="Transparent">
-    <Grid Margin="24,18,24,22">
+      Loaded="OnLoaded" Unloaded="OnUnloaded" Background="Transparent" Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+    <Grid Margin="20,16,20,12">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <Grid Margin="0,0,0,14">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <TextBlock Text="下载任务" Style="{StaticResource PageTitleStyle}" />
-            <ComboBox Grid.Column="1"
-                      Width="112"
-                      Margin="0,0,8,0"
-                      ItemsSource="{Binding DownloadViewOptions}"
-                      SelectedItem="{Binding SelectedDownloadView}" />
-            <ui:Button Grid.Column="2"
-                       Command="{Binding ClearCompletedJobsCommand}"
-                       Content="清理已完成"
-                       Icon="{ui:SymbolIcon Broom24}"
-                       ToolTip="只移除完成记录，不删除壁纸文件" />
-        </Grid>
-
-        <ListBox Grid.Row="1"
+        <StackPanel Margin="0,0,0,10">
+            <DockPanel>
+                <ui:Button DockPanel.Dock="Right" Command="{Binding ClearCompletedJobsCommand}"
+                           IsEnabled="{Binding HasCompleted}" Content="清理已完成"
+                           ToolTip="只移除完成记录，不删除壁纸文件" />
+                <TextBlock Text="下载任务" Style="{StaticResource PageTitleStyle}" />
+            </DockPanel>
+            <DockPanel Margin="0,10,0,0">
+                <ui:Button DockPanel.Dock="Right" Command="{Binding ResolveSessionCommand}"
+                           IsEnabled="{Binding CanRequestDownload}" Content="{Binding DownloadAction}"
+                           Visibility="{Binding NeedsAuthorization, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <RadioButton IsChecked="{Binding IsActiveView, Mode=OneWay}" Margin="0,0,18,0"
+                                 Command="{Binding SelectQueueViewCommand}" CommandParameter="0">
+                        <TextBlock Text="{Binding DownloadTaskCount, StringFormat=活动  {0}}" />
+                    </RadioButton>
+                    <RadioButton IsChecked="{Binding IsFailureView, Mode=OneWay}" Margin="0,0,18,0"
+                                 Command="{Binding SelectQueueViewCommand}" CommandParameter="1">
+                        <TextBlock Text="{Binding FailedDownloadCount, StringFormat=失败  {0}}" />
+                    </RadioButton>
+                    <RadioButton IsChecked="{Binding IsAllView, Mode=OneWay}" Margin="0,0,18,0"
+                                 Command="{Binding SelectQueueViewCommand}" CommandParameter="2">
+                        <TextBlock Text="{Binding AllJobCount, StringFormat=全部  {0}}" />
+                    </RadioButton>
+                </StackPanel>
+            </DockPanel>
+            <TextBlock Text="{Binding SessionStatus}" TextWrapping="Wrap" Margin="0,6,0,0"
+                       Visibility="{Binding NeedsAuthorization, Converter={StaticResource BooleanToVisibilityConverter}}" />
+            <StackPanel Orientation="Horizontal" Margin="0,8,0,0" Visibility="{Binding IsFailureView, Converter={StaticResource BooleanToVisibilityConverter}}">
+                <ComboBox Width="158" AutomationProperties.Name="失败原因" ItemsSource="{Binding FailureReasons}" SelectedItem="{Binding FailureReason}" />
+                <ui:Button Content="全选当前列表" Click="SelectAllFailed" Margin="10,0,6,0" />
+                <ui:Button x:Name="RetrySelected" Click="OnRetrySelected" Content="重试所选 (0)" IsEnabled="False" />
+                <TextBlock VerticalAlignment="Center" Text="按 Ctrl 或 Shift 多选" Margin="12,0,0,0" />
+            </StackPanel>
+        </StackPanel>
+        <ListBox x:Name="Jobs" SelectionMode="Extended" SelectionChanged="OnSelectionChanged" Grid.Row="1"
                  ItemsSource="{Binding DownloadJobs}"
                  BorderThickness="0"
                  Background="Transparent"
@@ -45,7 +61,7 @@
             </ListBox.ItemContainerStyle>
             <ListBox.ItemTemplate>
                 <DataTemplate>
-                    <Border Style="{StaticResource WallpaperCardStyle}" Padding="16,14">
+                    <Border Style="{StaticResource WallpaperCardStyle}" Padding="14,10">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
@@ -63,7 +79,7 @@
                                            FontSize="16"
                                            FontWeight="SemiBold"
                                            TextTrimming="CharacterEllipsis" />
-                                <TextBlock Text="{Binding PublishedFileIdText}"
+                                <TextBlock Text="{Binding PublishedFileIdText, StringFormat=工坊 ID · {0}}"
                                            Margin="0,3,0,0"
                                            FontSize="12"
                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
@@ -73,29 +89,29 @@
                                            Command="{Binding DataContext.PauseJobCommand, RelativeSource={RelativeSource AncestorType={x:Type Page}}}"
                                            CommandParameter="{Binding}"
                                            Icon="{ui:SymbolIcon Pause24}"
-                                           ToolTip="暂停"
+                                           ToolTip="暂停" AutomationProperties.Name="{Binding Title, StringFormat='暂停 {0}'}"
                                            Visibility="{Binding CanPause, Converter={StaticResource BooleanToVisibilityConverter}}" />
                                 <ui:Button Width="36" Height="36"
                                            Command="{Binding DataContext.ResumeJobCommand, RelativeSource={RelativeSource AncestorType={x:Type Page}}}"
                                            CommandParameter="{Binding}"
                                            Icon="{ui:SymbolIcon Play24}"
-                                           ToolTip="继续"
+                                           ToolTip="继续" AutomationProperties.Name="{Binding Title, StringFormat='继续 {0}'}"
                                            Visibility="{Binding CanResume, Converter={StaticResource BooleanToVisibilityConverter}}" />
                                 <ui:Button Width="36" Height="36"
                                            Command="{Binding DataContext.RetryJobCommand, RelativeSource={RelativeSource AncestorType={x:Type Page}}}"
                                            CommandParameter="{Binding}"
                                            Icon="{ui:SymbolIcon ArrowClockwise24}"
-                                           ToolTip="重试"
+                                           ToolTip="重试" AutomationProperties.Name="{Binding Title, StringFormat='重试 {0}'}"
                                            Visibility="{Binding CanRetry, Converter={StaticResource BooleanToVisibilityConverter}}" />
-                                <ui:Button Width="36" Height="36" Margin="6,0,0,0"
+                                <ui:Button Width="36" Height="36" Margin="16,0,0,0"
                                            Command="{Binding DataContext.CancelJobCommand, RelativeSource={RelativeSource AncestorType={x:Type Page}}}"
                                            CommandParameter="{Binding}"
                                            Icon="{ui:SymbolIcon Delete24}"
-                                           Appearance="Danger"
-                                           ToolTip="移除任务" />
+                                           Appearance="Secondary"
+                                           ToolTip="移除任务" AutomationProperties.Name="{Binding Title, StringFormat='移除任务 {0}'}" />
                             </StackPanel>
 
-                            <Grid Grid.Row="1" Grid.ColumnSpan="2" Margin="0,14,0,0">
+                            <Grid Grid.Row="1" Grid.ColumnSpan="2" Margin="0,10,0,0" Visibility="{Binding HasSize, Converter={StaticResource BooleanToVisibilityConverter}}">
                                 <ProgressBar Height="7"
                                              Maximum="100"
                                              Value="{Binding Progress, Mode=OneWay}" />
@@ -112,12 +128,10 @@
                                            Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
                             </Grid>
 
-                            <TextBlock Grid.Row="3" Grid.ColumnSpan="2"
-                                       Margin="0,7,0,0"
-                                       Text="{Binding ErrorMessage}"
-                                       TextWrapping="Wrap"
-                                       Foreground="{DynamicResource SystemFillColorCriticalBrush}"
-                                       Visibility="{Binding HasError, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                            <Expander Grid.Row="3" Grid.ColumnSpan="2" Margin="0,5,0,0"
+                                      Header="{Binding ErrorLabel}" Visibility="{Binding HasError, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                <TextBlock Text="{Binding ErrorMessage}" TextWrapping="Wrap" Margin="8" />
+                            </Expander>
                         </Grid>
                     </Border>
                 </DataTemplate>
@@ -129,7 +143,12 @@
                     VerticalAlignment="Center"
                     Visibility="{Binding IsDownloadQueueEmpty, Converter={StaticResource BooleanToVisibilityConverter}}">
             <ui:SymbolIcon Symbol="CloudArrowDown24" Width="42" Height="42" Opacity="0.35" />
-            <TextBlock Text="当前视图没有任务"
+            <ui:Button Appearance="Primary"
+                       Command="{Binding SelectQueueViewCommand}" CommandParameter="1"
+                       Visibility="{Binding ShowFailureLink, Converter={StaticResource BooleanToVisibilityConverter}}">
+                <TextBlock Text="{Binding FailedDownloadCount, StringFormat=查看 {0} 项失败任务}" />
+            </ui:Button>
+            <TextBlock Text="当前视图没有任务" HorizontalAlignment="Center"
                        Margin="0,12,0,0"
                        Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
         </StackPanel>

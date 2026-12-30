@@ -28,6 +28,75 @@ public sealed class SecurityAndStorageTests
     }
 
     [Fact]
+    public async Task Store_MissingPrimaryAndNullPrimaryCanRecoverFromBackup()
+    {
+        using var temp = new TempDirectory();
+        var path = Path.Combine(temp.Path, "settings.json");
+        var store = new AtomicJsonStore<AppSettings>(path, () => new AppSettings());
+        await File.WriteAllTextAsync(path + ".bak", """{"downloadRoot":"backup"}""");
+        Assert.Equal("backup", (await store.LoadAsync()).DownloadRoot);
+        await File.WriteAllTextAsync(path, "null");
+        Assert.Equal("backup", (await store.LoadAsync()).DownloadRoot);
+        Assert.Equal("backup", (await store.LoadAsync()).DownloadRoot);
+    }
+
+    [Fact]
+    public async Task Store_FailedSerializationLeavesNoTemporaryFiles()
+    {
+        using var temp = new TempDirectory();
+        var path = Path.Combine(temp.Path, "test.json");
+        var store = new AtomicJsonStore<object>(path, () => new object());
+        await Assert.ThrowsAsync<NotSupportedException>(() => store.SaveAsync(typeof(string)));
+        Assert.Empty(Directory.GetFiles(temp.Path));
+    }
+
+    [Fact]
+    public async Task Library_ReparsesEditedMetadataAndIsolatesRoots()
+    {
+        using var temp = new TempDirectory();
+        var root = Directory.CreateDirectory(Path.Combine(temp.Path, "root")).FullName;
+        var dir = Directory.CreateDirectory(Path.Combine(root, "123")).FullName;
+        var metadata = Path.Combine(dir, "project.json");
+        await File.WriteAllTextAsync(metadata, """{"title":"first"}""");
+        var service = new LocalLibraryService(Path.Combine(temp.Path, "library.json"));
+        var job = new DownloadJob { PublishedFileId = 123, TargetDirectory = dir, ManifestId = 95, Status = DownloadJobStatus.Completed };
+        var time = Directory.GetLastWriteTimeUtc(dir);
+        Assert.Equal("first", Assert.Single(await service.ScanAsync(root, [job])).Title);
+        await File.WriteAllTextAsync(metadata, """{"title":"updated"}""");
+        Directory.SetLastWriteTimeUtc(dir, time);
+        var scans = await Task.WhenAll(Enumerable.Range(0, 5).Select(_ => service.ScanAsync(root, [])));
+        Assert.All(scans, scan => Assert.Equal("updated", Assert.Single(scan).Title));
+        var other = Path.Combine(temp.Path, "other");
+        Assert.Empty(await service.ScanAsync(other, []));
+        Directory.CreateDirectory(Path.Combine(other, "123"));
+        await File.WriteAllTextAsync(Path.Combine(other, "123", "project.json"), "[]");
+        var project = Assert.Single(await service.ScanAsync(other, [job]));
+        Assert.Equal(0UL, project.ManifestId);
+        Assert.Equal("123", project.Title);
+    }
+
+    [Fact]
+    public async Task CredentialStore_DoesNotRestoreOldAccountsFromABackup()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var temp = new TempDirectory();
+        var path = Path.Combine(temp.Path, "credential.json");
+        var store = new DpapiTokenStore(path);
+        await store.SaveAsync(new StoredSteamCredential("first", "dummy"));
+        File.Copy(path, path + ".bak");
+        File.Delete(path);
+        Assert.Null(await store.LoadAsync());
+        await store.SaveAsync(new StoredSteamCredential("second", "dummy"));
+        await store.SaveAsync(new StoredSteamCredential("third", "dummy"));
+        Assert.False(File.Exists(path + ".bak"));
+        Assert.Equal("third", (await store.LoadAsync())?.AccountName);
+    }
+
+    [Fact]
     public void ManifestPath_NormalizesSafeNestedPath()
     {
         using var temporary = new TempDirectory();
@@ -52,6 +121,48 @@ public sealed class SecurityAndStorageTests
 
         Assert.Equal("first", loaded.DownloadRoot);
         Assert.NotEmpty(Directory.GetFiles(temporary.Path, "settings.json.corrupt-*"));
+    }
+
+    [Fact]
+    public async Task Settings_FailedWriteDoesNotLeakIntoNextSave()
+    {
+        using var temporary = new TempDirectory();
+        var path = Path.Combine(temporary.Path, "settings.json");
+        var file = new AtomicJsonStore<AppSettings>(path, () => new());
+        var original = new AppSettings { ConcurrentChunks = 4, LibraryPageSize = 10 };
+        var settings = new AppSettingsStore(file, original);
+        Directory.CreateDirectory(path);
+        var error = await Record.ExceptionAsync(() => settings.UpdateAsync(
+            current => current with { ConcurrentChunks = 8, LibraryPageSize = 5 }));
+        Assert.True(error is IOException or UnauthorizedAccessException);
+        Assert.Same(original, settings.Current);
+
+        Directory.Delete(path);
+        await settings.UpdateAsync(current => current with { ExactSearch = true });
+        var saved = await file.LoadAsync();
+        Assert.True(saved.ExactSearch);
+        Assert.Equal(4, saved.ConcurrentChunks);
+        Assert.Equal(10, saved.LibraryPageSize);
+    }
+
+    [Fact]
+    public async Task Settings_OverlappingUpdatesPreserveIndependentChanges()
+    {
+        using var temporary = new TempDirectory();
+        var file = new AtomicJsonStore<AppSettings>(Path.Combine(temporary.Path, "settings.json"), () => new());
+        var settings = new AppSettingsStore(file, new AppSettings());
+        await Task.WhenAll(
+            settings.UpdateAsync(current => current with { DownloadRoot = "new-root" }),
+            settings.UpdateAsync(current => current with { ConcurrentChunks = 8 }),
+            settings.UpdateAsync(current => current with { BrowseGenres = ["Anime"] }));
+
+        var saved = await file.LoadAsync();
+        Assert.Equal("new-root", saved.DownloadRoot);
+        Assert.Equal(8, saved.ConcurrentChunks);
+        Assert.Equal(["Anime"], saved.BrowseGenres);
+        Assert.Equal(saved.DownloadRoot, settings.Current.DownloadRoot);
+        Assert.Equal(saved.ConcurrentChunks, settings.Current.ConcurrentChunks);
+        Assert.Equal(saved.BrowseGenres, settings.Current.BrowseGenres);
     }
 
     [Fact]
